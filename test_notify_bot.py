@@ -134,7 +134,7 @@ class Machine:
         return done.stdout
 
     def t3_thread_list(self, arguments):
-        return {"threads": [self.public(thread) for thread in self.threads.values() if not thread.get("settled")]}
+        return {"threads": [self.public(thread) for thread in list(self.threads.values()) if thread["runs"] and not thread.get("settled")]}
 
     def public(self, thread):
         runs = thread["runs"]
@@ -598,10 +598,9 @@ def main(part):
         for machine in machines.values():
             wait(lambda: os.path.exists(machine.path("state.json")), "first round")
         part(*machines.values())
-        nothing_leaked()
         for machine in machines.values():
             machine.stop()
-        time.sleep(1)
+        nothing_leaked()
         shutil.rmtree(ROOT)
     except BaseException:
         for machine in machines.values():

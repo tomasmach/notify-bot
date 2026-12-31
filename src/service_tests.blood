@@ -1,0 +1,48 @@
+namespace notify_bot
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => std.json.Value.Null } }
+
+test "half of an emoji at the end of a cut text does not make the answer unreadable" {
+    let cut = "{\"text\":\"ahoj \\ud83d\",\"b\":\"\\ud83d\\ude00\",\"c\":\"\\\\ud83d\"}"
+    let value = parse_reply(cut)?
+    assert text_at(value, "text") == "ahoj \u{fffd}"
+    assert text_at(value, "b") == "\u{1f600}"
+    assert text_at(value, "c") == "\\ud83d"
+}
+
+test "what happens with a finished run" {
+    let done = json("{\"status\":\"completed\"}")
+    let running = json("{\"status\":\"running\"}")
+    let started = json("{\"status\":\"running\",\"startedAt\":\"2026-01-01T00:00:00Z\"}")
+    assert verdict(running, .None, false, "", false, true) == .NotYet
+    assert verdict(done, .Some(started.clone()), false, "", false, true) == .Skip
+    assert verdict(done, .Some(running.clone()), false, "", false, true) == .NotYet
+    assert verdict(done, .None, true, "", false, true) == .NotYet
+    assert verdict(done, .None, false, "nobody", false, true) == .Skip
+    assert verdict(done, .None, false, "", true, false) == .Hold
+    assert verdict(done, .None, false, "", true, true) == .Send
+    assert verdict(done, .None, false, "", false, false) == .Send
+}
+
+fn state(thread: str, unchanged: f64) -> str { classify(json(thread), unchanged, 1800.0) }
+
+test "the state of a thread" {
+    assert state("{\"status\":\"completed\"}", 0.0) == "done"
+    assert state("{\"status\":\"cancelled\"}", 0.0) == "error"
+    assert state("{\"status\":\"running\"}", 1799.0) == "running"
+    assert state("{\"status\":\"running\"}", 1800.0) == "stuck"
+    assert state("{\"status\":\"completed\",\"pendingBackgroundTasks\":[{}]}", 0.0) == "running"
+    assert state("{\"status\":\"completed\",\"pendingBackgroundTasks\":[]}", 0.0) == "done"
+    assert state("{\"status\":\"running\",\"pendingRequestCount\":1}", 9999.0) == "waiting"
+    assert state("{\"status\":\"running\",\"pendingRequestCount\":0,\"blockedOnThreadWait\":true}", 9999.0) == "running"
+}
+
+test "runs that ended before the service saw the thread are not reported" {
+    let runs: Vec<std.json.Value> = [
+        json("{\"runId\":\"a\",\"ordinal\":4,\"completedAt\":\"2026-01-01T00:00:00Z\"}"),
+        json("{\"runId\":\"b\",\"ordinal\":5,\"completedAt\":\"2026-01-02T00:00:00Z\"}"),
+    ]
+    assert resolve_anchor(json("{\"after\": 1767225600.0}"), runs) == 4
+    assert resolve_anchor(json("{\"after\": 1.0}"), runs) == 3
+    assert resolve_anchor(json("{\"after\": 1.0}"), []) == 0
+}

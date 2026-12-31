@@ -494,7 +494,10 @@ pub fn run(move config: Config) -> u8 needs { std.sys.Host, http.Client, crypto.
         let failed = try { bot.round()?; "" } catch {
             T3Unavailable { text } => text.clone(),
             ConfigProblem { text } => text.clone(),
-            _ => ?
+            std.sys.IoError { kind, path } => {
+                bot.t3.close(bot.config)
+                fail std.sys.IoError { kind, path: path.clone() }
+            }
         }
         if failed != problem { log(if failed.is_empty() { "working again" } else { failed.clone() }) }
         problem = failed

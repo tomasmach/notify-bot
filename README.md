@@ -2,7 +2,9 @@
 
 Tells a bot in [OpenBot](https://github.com/openbot-hub/openbot) when its [T3 Code](https://t3.codes) thread is done, waits for an answer, failed or got stuck. The bot does not have to poll its threads.
 
-It is for you if you run T3 Code on one or more of your own machines (macOS or Linux) and let OpenBot bots start threads there. It is one Python file with no dependencies and works with the Python 3.9 that comes with macOS.
+It is for you if you run T3 Code on one or more of your own machines (macOS or Linux) and let OpenBot bots start threads there. It is one binary written in [Blood](https://github.com/anomalyco/blood). The older Python version is in [python/](python/notify-bot.py) and the two can replace each other at any time.
+
+Blood is early pre-alpha. Webhook signatures and HTTPS use AWS-LC, but the Blood bindings around it have not been audited.
 
 ## Which bot gets the report
 
@@ -40,7 +42,7 @@ The webhook gets signed JSON of type `t3.thread`. Its `data` has `machine`, `thr
 
 One machine is the hub. Only the hub calls webhooks, the others hand their reports to it over ssh.
 
-1. Copy `notify-bot.py` to `~/.local/bin/` on every machine.
+1. Build with `./build.sh` (see [Development](#development)). Copy the binary to `~/.local/bin/notify-bot` and `notify-bot.py`, a small launcher, next to it on every machine. The machines also need `/usr/bin/python3` for the launcher and the `sqlite3` command.
 2. Create `~/.config/notify-bot/env` with mode 600: [hub](config/hub.env.example), [other machines](config/machine.env.example). The hub and the other machines must reach each other over ssh without a password.
 3. In OpenBot create a routine with a webhook for every bot. On the hub run `notify-bot.py add-bot "<name>" <url> <routineId>`. It writes `bots.json` ([example](config/bots.json.example)). The signing key stays in OpenBot and is read for every delivery.
 4. Install the service: [macOS](service/notify-bot.plist) to `~/Library/LaunchAgents/`, [Linux](service/notify-bot.service) to `~/.config/systemd/user/`. Change the paths and the label in the macOS file.
@@ -64,6 +66,20 @@ A report that cannot be delivered stays in a queue on disk until it can. After 3
 
 ## Development
 
-`python3 test_notify_bot.py` runs three fake machines with fake T3 Code servers and webhooks, about a minute. `./deploy` puts main on all machines, see [AGENTS.md](AGENTS.md).
+You need Blood 0.0.28, pinned in [package.blood](package.blood): `curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28`. Building for Linux on a Mac also needs Docker.
+
+```
+./build.sh                          build/notify-bot-<system>-<processor> for this machine
+./build.sh Linux-x86_64             the Linux binary, built in a container
+blood test                          unit tests
+python3 test_notify_bot.py          three fake machines with fake T3 Code servers and webhooks, about a minute
+python3 test_notify_bot.py python   the same scenarios for the Python version
+python3 compare.py                  both versions over the real T3 Code of this machine, reads only, tells no bot
+python3 benchmark/benchmark.py      speed and size of both versions
+./deploy                            put main on all machines
+./deploy --python                   go back to the Python version
+```
+
+![Python and Blood compared](benchmark/results.png)
 
 MIT license.
