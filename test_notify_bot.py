@@ -1,12 +1,15 @@
 """Dry run of notify-bot.py: three fake machines, fake T3 servers, fake webhooks and fake ssh. Touches nothing real.
 
-Usage: python3 test_notify_bot.py [path to notify-bot.py]   (about a minute, five independent parts at once)
+Usage: python3 test_notify_bot.py [blood | python]   (about a minute, six independent parts at once)
 """
-import hashlib, hmac, json, os, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import hashlib, hmac, json, os, platform, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SCRIPT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else os.path.join(os.path.dirname(__file__), "notify-bot.py"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+BINARY = f"build/notify-bot-{platform.system()}-{platform.machine()}"
+VERSIONS = {"blood": {"notify-bot.py": "notify-bot.py", BINARY: "notify-bot"}, "python": {"python/notify-bot.py": "notify-bot.py"}}
+TESTED = sys.argv[1] if len(sys.argv) > 1 else "blood"
 ROOT = tempfile.mkdtemp(prefix="notify-bot-test-")
 HUB, SPOKES = "hub", ["spoke1", "spoke2"]
 BOTS = {"Alarm Bot": "aaaa-1", "Garden PM": "bbbb-2", "Žížala Cofounder": "cccc-3"}
@@ -68,7 +71,7 @@ class Machine:
         with sqlite3.connect(self.database) as database:
             database.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)")
         self.script = os.path.join(self.home, ".local/bin/notify-bot.py")
-        shutil.copy(SCRIPT, self.script)
+        self.install(TESTED)
         t3 = os.path.join(self.home, ".local/bin/t3")
         with open(t3, "w") as handle:
             handle.write('#!/bin/sh\necho \'{"token":"t","sessionId":"s","expiresAt":"2099-01-01T00:00:00Z"}\'\n')
@@ -83,6 +86,12 @@ class Machine:
             env["NOTIFY_HUB"] = HUB
         self.write(".config/notify-bot/env", "".join(f"{key}={value}\n" for key, value in env.items()))
         self.start_t3()
+
+    def install(self, version):
+        for path, name in VERSIONS[version].items():
+            target = os.path.join(os.path.dirname(self.script), name)
+            shutil.copy(os.path.join(HERE, path), target + ".new")
+            os.replace(target + ".new", target)
 
     def write(self, path, text):
         full = os.path.join(self.home, path)
@@ -480,15 +489,14 @@ def outages(hub, one, two):
 
 
 def watchers(hub, one, two):
-    with open(one.script, "a") as handle:
-        handle.write("\n# older\n")
     one.stop()
+    one.install("python" if TESTED == "blood" else "blood")
     one.start()
     wait(alerts, "version alert")
     time.sleep(3)
     assert len(alerts()) == 1 and "spoke1 běží jiná verze" in alerts()[0], alerts()
-    shutil.copy(SCRIPT, one.script)
     one.stop()
+    one.install(TESTED)
     one.start()
     passed("different version: one alert")
 
@@ -509,7 +517,7 @@ def watchers(hub, one, two):
 def nothing_leaked(*_):
     for machine in machines.values():
         text = machine.log()
-        assert "Traceback" not in text, text[-3000:]
+        assert not any(crash in text for crash in ("Traceback", "blood trap", "blood failure")), text[-3000:]
     for folder, _, files in os.walk(os.path.join(ROOT, "hosts")):
         for name in files:
             with open(os.path.join(folder, name), errors="replace") as handle:
@@ -517,7 +525,56 @@ def nothing_leaked(*_):
     passed("no crash, no key in any log, state or config of the machines")
 
 
-PARTS = [threads_and_keys, restart_and_mach, handovers, outages, watchers]
+def swap(hub, one, two):
+    every = list(machines.values())
+    first, second = ("python", "blood") if TESTED == "blood" else ("blood", "python")
+
+    def replace(version):
+        for machine in every:
+            machine.stop()
+            machine.install(version)
+            machine.start()
+
+    replace(first)
+    for machine in every:
+        machine.end(machine.thread(f"before-{machine.name}"))
+        machine.thread(f"question-{machine.name}")
+        machine.threads[f"question-{machine.name}"]["pendingRequestCount"] = 1
+        machine.add(f"question-{machine.name}", "user_input_request",
+                    '{"questions": [{"b": 1, "a": "Žluťoučký \\"kůň\\"\\n\\u0001\\ud83d\\ude00", "c": [1.5, null, true]}]}', status="waiting")
+        machine.thread(f"runs-{machine.name}")
+    wait(lambda: all(got(f"before-{m.name}") and got(f"question-{m.name}") for m in every), "reports of the first version")
+    down.add("all")
+    for machine in every:
+        machine.end(machine.thread(f"queued-{machine.name}"))
+    wait(lambda: all(json.load(open(m.path("state.json"))).get("outbox") for m in every), "a queue on every machine")
+    for version in (second, first, second):
+        replace(version)
+        time.sleep(1.5)
+        assert all(json.load(open(m.path("state.json"))).get("outbox") for m in every), f"{version} lost the queue"
+    down.clear()
+    wait(lambda: all(got(f"queued-{m.name}") for m in every), "the queue after the swap")
+    for machine in every:
+        machine.add(f"question-{machine.name}", "assistant_message", "same question, one more item")
+        machine.write_message(f"runs-{machine.name}", "Spustil: Žížala Cofounder\npřebírám")
+        machine.end(f"runs-{machine.name}")
+    wait(lambda: all(told(f"runs-{m.name}") == ["Žížala Cofounder"] for m in every), "run that ended after the swap")
+    time.sleep(2)
+    for machine in every:
+        counts = [len(got(f"{kind}-{machine.name}")) for kind in ("before", "question", "queued", "runs")]
+        assert counts == [1, 1, 1, 1], (machine.name, counts)
+    passed("swapping the versions there and back: the queue survives, nothing is lost or sent twice")
+
+    for running, other in ((second, first), (first, second)):
+        replace(running)
+        time.sleep(1)
+        hub.install(other)
+        refused_start = subprocess.run(["/usr/bin/python3", "-I", hub.script, "run"], env=hub.env(), capture_output=True, text=True, timeout=20)
+        assert refused_start.returncode == 1 and "already uses" in refused_start.stderr, refused_start
+    passed("a second service refuses to start, whichever version runs")
+
+
+PARTS = [threads_and_keys, restart_and_mach, handovers, outages, watchers, swap]
 
 
 def main(part):
@@ -560,6 +617,6 @@ def main(part):
 if len(sys.argv) > 2:
     main(PARTS[int(sys.argv[2])])
 else:
-    running = [subprocess.Popen([sys.executable, os.path.abspath(__file__), SCRIPT, str(number)]) for number in range(len(PARTS))]
+    running = [subprocess.Popen([sys.executable, os.path.abspath(__file__), TESTED, str(number)]) for number in range(len(PARTS))]
     failed = [PARTS[number].__name__ for number, process in enumerate(running) if process.wait()]
     sys.exit(f"FAILED: {', '.join(failed)}" if failed else print("all scenarios passed"))

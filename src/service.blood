@@ -1,0 +1,508 @@
+namespace notify_bot
+
+const PAUSE_SECONDS: f64 = 300.0
+
+pub struct Bot {
+    config: Config
+    t3: T3
+    state: std.json.Value
+    entries: std.OrderedMap<str, std.json.Value>
+    outbox: Vec<std.json.Value>
+    bots: Vec<str>
+    watched_at: f64
+    hub_problem: str
+    retry_at: Map<str, f64>
+    failures: Map<str, u64>
+}
+
+@derive(Copy, Eq, Show)
+enum Verdict { Send, Hold, NotYet, Skip }
+
+fn is_active(status: str) -> bool {
+    status == "preparing" || status == "queued" || status == "starting" || status == "running"
+}
+
+fn is_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "interrupted" || status == "cancelled" || status == "rolled_back"
+}
+
+fn busy(thread: std.json.Value) -> bool {
+    holds(thread, "pendingBackgroundTasks") || holds(thread, "blockedOnThreadWait")
+}
+
+fn asks(thread: std.json.Value) -> bool {
+    holds(thread, "waitingForInput") || holds(thread, "pendingRequestCount")
+}
+
+pub fn classify(thread: std.json.Value, unchanged: f64, stuck: f64) -> str {
+    let status = text_at(thread, "status")
+    if asks(thread) { return "waiting" }
+    if holds(thread, "blockedOnThreadWait") { return "running" }
+    if is_active(status) || (is_terminal(status) && busy(thread)) {
+        return if unchanged >= stuck { "stuck" } else { "running" }
+    }
+    if status == "waiting" { return "running" }
+    if is_terminal(status) { return if status == "completed" { "done" } else { "error" } }
+    "idle"
+}
+
+fn note_busy_end(mut entry: std.json.Value, thread: std.json.Value) {
+    let latest = copy_at(thread, "latestRunId")
+    let ends = items_at(entry, "busyEnds")
+    if !is_active(text_at(thread, "status")) && busy(thread) && !ends.contains(latest) {
+        ends.push(move latest)
+        put(mut entry, "busyEnds", list(move ends))
+    }
+}
+
+fn new_entry(thread: std.json.Value, last_tick: Option<f64>, at: f64) -> std.json.Value {
+    let entry = std.json.object().finish()
+    put(mut entry, "marker", .Null)
+    put(mut entry, "since", std.json.Value.from_f64(at))
+    put(mut entry, "sent", .Null)
+    put(mut entry, "asked", .Null)
+    put(mut entry, "through", .Null)
+    put(mut entry, "throughRun", .Null)
+    let created = parse_time(text_at(thread, "createdAt"))
+    let started_later = if last_tick is .Some(tick) { created > tick } else { false }
+    if started_later {
+        put(mut entry, "through", std.json.Value.from_i64(0))
+    } else {
+        let anchor = std.json.object().finish()
+        put(mut anchor, "after", std.json.Value.from_f64(last_tick ?? at))
+        put(mut entry, "anchor", move anchor)
+    }
+    let older = if last_tick is .Some(tick) { created < tick } else { true }
+    if older && asks(thread) { put(mut entry, "asked", string("run:${text_at(thread, "latestRunId")}")) }
+    entry
+}
+
+pub fn resolve_anchor(anchor: std.json.Value, runs: Vec<std.json.Value>) -> i64 {
+    let decided: Option<i64> = .None
+    for run in runs {
+        let last: Option<i64> = if float_at(anchor, "after") is .Some(after) {
+            if holds(run, "completedAt") && parse_time(text_at(run, "completedAt")) <= after { .Some(ordinal(run)) } else { .None }
+        } else if text_at(run, "runId") == text_at(anchor, "afterRun") {
+            .Some(if holds(anchor, "inclusive") { ordinal(run) } else { ordinal(run) - 1 })
+        } else { .None }
+        if last is .Some(found) {
+            decided = .Some(if decided is .Some(best) { std.num.max(best, found) } else { found })
+        }
+    }
+    if decided is .Some(found) { return found }
+    if runs.len() > 0 { ordinal(runs[0]) - 1 } else { 0 }
+}
+
+pub fn Bot.open(move config: Config) -> Bot needs { std.sys.Host } fails { std.sys.IoError, ConfigProblem } {
+    let path = "${config.state_dir}/state.json"
+    let state = std.json.object().finish()
+    if file_exists(path) {
+        state = std.json.Value.parse(std.sys.Fs.read_text(path)?) catch {
+            _ => fail ConfigProblem { text: "$path is not valid JSON" }
+        }
+    } else {
+        put(mut state, "lastTick", .Null)
+    }
+    let entries: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    let threads = copy_at(state, "threads")
+    for id in keys_of(threads) { entries.insert(id.clone(), copy_at(threads, id)) }
+    drop_key(mut state, "threads")
+    let outbox = items_at(state, "outbox")
+    drop_key(mut state, "outbox")
+    let bots = [name.as_str() ?? "" for name in items_at(state, "bots")]
+    Bot {
+        config: move config, t3: T3.new(), state: move state, entries: move entries, outbox: move outbox, bots: move bots,
+        watched_at: 0.0, hub_problem: "", retry_at: Map.new(), failures: Map.new(),
+    }
+}
+
+fn Bot.save(bot: Bot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let threads = std.json.object()
+    bot.entries.for_each { id, entry => threads.push(id, entry) }
+    let state = bot.state.clone()
+    put(mut state, "threads", threads.finish())
+    put(mut state, "outbox", list(bot.outbox.clone()))
+    write_private("${bot.config.state_dir}/state.json", dump(state))?
+}
+
+fn Bot.tick(mut bot: Bot) needs { std.sys.Host, http.Client, crypto.Crypto } fails { T3Unavailable, ConfigProblem, std.sys.IoError } {
+    let at = now()
+    if bot.bots.len() == 0 { fail ConfigProblem { text: "no list of bots yet" } }
+    let threads = bot.t3.unsettled_threads(bot.config)?
+    let last_tick = float_at(bot.state, "lastTick")
+    let ids: Vec<str> = []
+    bot.entries.for_each { id, _ => ids.push(id.clone()) }
+    let pause = at - (last_tick ?? at)
+    if pause > PAUSE_SECONDS {
+        for id in ids {
+            let entry = bot.entries.get_cloned(id) ?? std.json.Value.Null
+            put(mut entry, "since", std.json.Value.from_f64((float_at(entry, "since") ?? at) + pause))
+            bot.entries.insert(id.clone(), move entry)
+        }
+    }
+    let listed: Map<str, u64> = Map.new()
+    for i in 0..threads.len() {
+        let id = text_at(threads[i], "threadId")
+        listed.insert(id.clone(), i)
+        if !bot.entries.contains(id) {
+            bot.entries.insert(id.clone(), new_entry(threads[i], last_tick, at))
+            ids.push(move id)
+        }
+    }
+    for id in ids {
+        let entry = bot.entries.get_cloned(id) ?? std.json.Value.Null
+        let keep = try {
+            if listed.lookup(id) is .Some(i) {
+                let _ = bot.track(threads[i], mut entry, at, .None)?
+                true
+            } else {
+                bot.follow_settled(id, mut entry, at)?
+            }
+        } catch {
+            T3Unavailable { text } => !text.contains("thread_not_found"),
+            _ => ?
+        }
+        if keep {
+            bot.entries.insert(id.clone(), move entry)
+        } else {
+            let _ = bot.entries.remove(id)
+        }
+    }
+    put(mut bot.state, "lastTick", std.json.Value.from_f64(at))
+    bot.save()?
+}
+
+/// Whether the settled thread still has something to report.
+fn Bot.follow_settled(mut bot: Bot, id: str, mut entry: std.json.Value, at: f64) -> bool
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { T3Unavailable, ConfigProblem, std.sys.IoError }
+{
+    let snap = bot.t3.snapshot(bot.config, id, "")?
+    if holds(snap.thread, "archived") { return false }
+    let latest = copy_at(snap.thread, "latestRunId")
+    let thread = snap.thread.clone()
+    let status = bot.track(thread, mut entry, at, .Some(snap))?
+    let settled = entry.get_view("anchor").is_none() && copy_at(entry, "throughRun") == latest
+    !(settled && (status == "done" || status == "error" || status == "idle"))
+}
+
+fn Bot.track(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64, given: Option<Snapshot>) -> str
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { T3Unavailable, ConfigProblem, std.sys.IoError }
+{
+    let id = text_at(thread, "threadId")
+    let latest = copy_at(thread, "latestRunId")
+    let marker = list([latest.clone(), copy_at(thread, "status"), copy_at(thread, "itemCount"), .Bool(holds(thread, "pendingBackgroundTasks"))])
+    if copy_at(entry, "marker") != marker {
+        put(mut entry, "marker", marker.clone())
+        put(mut entry, "since", std.json.Value.from_f64(at))
+    }
+    if entry.get_view("busyEnds").is_none() { put(mut entry, "busyEnds", list([])) }
+    note_busy_end(mut entry, thread)
+    let look = list([latest.clone(), copy_at(thread, "status"), .Bool(busy(thread))])
+    if entry.get_view("anchor").is_some() || (latest != copy_at(entry, "throughRun") && look != copy_at(entry, "looked")) {
+        let checked = try {
+            let snap = if given is .Some(ready) { ready.clone() } else { bot.t3.snapshot(bot.config, id, "")? }
+            note_busy_end(mut entry, snap.thread)
+            bot.decide(thread, mut entry, at, mut snap)? && text_at(snap.thread, "status") == text_at(thread, "status")
+        }
+        match checked {
+            .Ok(done) => {
+                if done { put(mut entry, "looked", move look) }
+                drop_key(mut entry, "problem")
+            }
+            .Err(problem) => {
+                if text_at(entry, "problem") != problem.text { log("runs of $id not checked yet: ${problem.text}") }
+                put(mut entry, "problem", string(problem.text))
+            }
+        }
+    }
+    let status = classify(thread, at - (float_at(entry, "since") ?? at), bot.config.stuck)
+    if status == "running" { put(mut entry, "sent", .Null) }
+    if status == "waiting" { bot.notify_question(thread, mut entry, at)? }
+    let key = list([string(status), latest.clone()])
+    if status == "stuck" && copy_at(entry, "sent") != key {
+        // A provider subagent can wait a long time for a free slot; its parent thread watches it.
+        if id.starts_with("thread:subagent:") && holds(thread, "parentThreadId") {
+            log("not sent stuck $id ${short_title(thread)}: its parent thread watches it")
+            put(mut entry, "sent", move key)
+        } else if bot.notify_state(thread, mut entry, status, at)? {
+            put(mut entry, "sent", move key)
+        }
+    }
+    status
+}
+
+fn short_title(thread: std.json.Value) -> str { first_chars(text_at(thread, "title"), 60) }
+
+fn Bot.notify_question(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64)
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { T3Unavailable, ConfigProblem, std.sys.IoError }
+{
+    if copy_at(entry, "questionSeen") == copy_at(entry, "marker") { return }
+    let id = text_at(thread, "threadId")
+    let question = bot.t3.pending_question(bot.config, id) catch {
+        T3Unavailable { text } => {
+            log("question of $id not read yet: $text")
+            return
+        }
+    }
+    let asked = first_chars(sha256_hex(question), 32)
+    if text_at(entry, "asked") == "run:${text_at(thread, "latestRunId")}" { put(mut entry, "asked", string(asked)) }
+    if text_at(entry, "asked") != asked && !bot.notify_state(thread, mut entry, "waiting", at)? { return }
+    put(mut entry, "asked", string(asked))
+    put(mut entry, "questionSeen", copy_at(entry, "marker"))
+}
+
+struct Destination { bot: str, reason: str }
+
+/// `.None` when T3 cannot tell yet.
+fn Bot.destination(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64, mut snap: Snapshot) -> Option<Destination>
+    needs { std.sys.Host, http.Client }
+{
+    if at < (float_at(entry, "retryStarter") ?? 0.0) { return .None }
+    let owner = bot.t3.owner(bot.config, mut snap, bot.bots) catch {
+        T3Unavailable { text } => {
+            put(mut entry, "retryStarter", std.json.Value.from_f64(at + 300.0))
+            log("cannot tell whose ${text_at(thread, "threadId")} is yet, trying again in 5 min: $text")
+            return .None
+        }
+    }
+    drop_key(mut entry, "retryStarter")
+    match owner {
+        .Ok(name) => .Some(Destination { bot: name.clone(), reason: "" }),
+        .Err(reason) => .Some(Destination { bot: "", reason: reason.clone() }),
+    }
+}
+
+fn Bot.decide(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64, mut snap: Snapshot) -> bool
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let target = Destination { bot: "", reason: "its parent thread gets the result" }
+    if !bot.t3.reports_to_parent(bot.config, mut snap, bot.bots)? {
+        let .Some(found) = bot.destination(thread, mut entry, at, mut snap) else { return false }
+        target = found
+    }
+    let id = text_at(thread, "threadId")
+    let runs = snap.runs.clone()
+    if entry.get_view("anchor").is_some() {
+        let through = resolve_anchor(copy_at(entry, "anchor"), runs)
+        drop_key(mut entry, "anchor")
+        put(mut entry, "through", std.json.Value.from_i64(through))
+        put(mut entry, "throughRun", .Null)
+        for run in runs {
+            if ordinal(run) == through { put(mut entry, "throughRun", copy_at(run, "runId")) }
+        }
+    }
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if ordinal(run) <= (int_at(entry, "through") ?? 0) { continue }
+        let run_id = text_at(run, "runId")
+        let following: Option<std.json.Value> = if i + 1 < runs.len() { .Some(runs[i + 1].clone()) } else { .None }
+        let ended = if holds(run, "completedAt") { parse_time(text_at(run, "completedAt")) } else { at }
+        let by_person = following.is_none() && target.reason.is_empty() && snap.person_wrote_last(mut bot.t3, bot.config, ended)?
+        let calm = at - (float_at(entry, "since") ?? at) >= bot.config.quiet
+        let was_busy = items_at(entry, "busyEnds").contains(copy_at(run, "runId"))
+        let waits = busy(thread) || busy(snap.thread) || text_at(snap.thread, "status") == "waiting"
+        let status = text_at(run, "status")
+        match verdict(run, following, waits, target.reason, by_person || status != "completed" || was_busy, calm) {
+            .Hold => return false,
+            .NotYet => return true,
+            .Skip => {
+                if following.is_none() {
+                    log("not sent ${if status == "completed" { "done" } else { "error" }} $id ${short_title(thread)}: ${target.reason}")
+                }
+            }
+            .Send => {
+                let word = if status == "completed" { "done" } else { "error" }
+                let text = bot.t3.run_text(bot.config, id, run_id)?
+                let item = std.json.object().finish()
+                put(mut item, "bot", string(target.bot))
+                put(mut item, "body", bot.body(thread, target.bot, word, status, text, "$id|$run_id|$word", by_person))
+                bot.outbox.push(move item)
+            }
+        }
+        put(mut entry, "through", copy_at(run, "ordinal"))
+        put(mut entry, "throughRun", copy_at(run, "runId"))
+        if was_busy {
+            put(mut entry, "busyEnds", list([kept.clone() for kept in items_at(entry, "busyEnds") if kept != copy_at(run, "runId")]))
+        }
+    }
+    put(mut entry, "throughRun", copy_at(snap.thread, "latestRunId"))
+    true
+}
+
+pub fn verdict(run: std.json.Value, following: Option<std.json.Value>, waits: bool, reason: str, may_go_on: bool, calm: bool) -> Verdict {
+    if !is_terminal(text_at(run, "status")) { return .NotYet }
+    if following is .Some(next) { return if holds(next, "startedAt") { .Skip } else { .NotYet } }
+    if waits { return .NotYet }
+    if !reason.is_empty() { return .Skip }
+    if may_go_on && !calm { .Hold } else { .Send }
+}
+
+fn Bot.deliver_outbox(mut bot: Bot) needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    let blocked: Vec<str> = []
+    let i: u64 = 0
+    while i < bot.outbox.len() {
+        let item = bot.outbox[i].clone()
+        let name = text_at(item, "bot")
+        if blocked.contains(name) || now() < (bot.retry_at.lookup(name) ?? 0.0) {
+            if !blocked.contains(name) { blocked.push(name) }
+            i += 1
+        } else if bot.send(name, copy_at(item, "body"))? {
+            let _ = try bot.outbox.remove(i)
+            bot.save()?
+        } else {
+            blocked.push(name)
+            i += 1
+        }
+    }
+}
+
+fn Bot.notify_state(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, status: str, at: f64) -> bool
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { T3Unavailable, ConfigProblem, std.sys.IoError }
+{
+    let id = text_at(thread, "threadId")
+    let snap = bot.t3.snapshot(bot.config, id, "")?
+    let .Some(target) = bot.destination(thread, mut entry, at, mut snap) else { return false }
+    let reason = target.reason.clone()
+    if reason.is_empty() {
+        if at < (bot.retry_at.lookup(target.bot) ?? 0.0) { return false }
+        if snap.person_wrote_last(mut bot.t3, bot.config, std.f64.INFINITY)? { reason = "a person wrote last" }
+    }
+    if !reason.is_empty() {
+        log("not sent $status $id ${short_title(thread)}: $reason")
+        return true
+    }
+    let since = if entry.get_view("since") is .Some(value) { dump(value) } else { "" }
+    let event = "$id|${text_at(thread, "latestRunId")}|$status|$since"
+    let text = bot.t3.last_text(bot.config, id)?
+    bot.send(target.bot, bot.body(thread, target.bot, status, text_at(thread, "status"), text, event, false))?
+}
+
+fn Bot.body(bot: Bot, thread: std.json.Value, name: str, status: str, t3_status: str, text: str, event: str, by_person: bool) -> std.json.Value {
+    let last = std.text.join(std.text.split_whitespace(text), " ")
+    let shown = first_chars(last, 300)
+    if shown.len() < last.len() { shown.push("…") }
+    let body = std.json.object().finish()
+    put(mut body, "eventId", string(first_chars(sha256_hex("${bot.config.machine}|$event"), 32)))
+    put(mut body, "machine", string(bot.config.machine))
+    put(mut body, "threadId", copy_at(thread, "threadId"))
+    put(mut body, "projectId", copy_at(thread, "projectId"))
+    put(mut body, "title", copy_at(thread, "title"))
+    put(mut body, "status", string(status))
+    put(mut body, "t3Status", string(t3_status))
+    put(mut body, "lastMessage", string(shown))
+    put(mut body, "machWroteLast", .Bool(by_person))
+    put(mut body, "spustil", string(name))
+    put(mut body, "link", copy_at(thread, "link"))
+    body
+}
+
+fn Bot.send(mut bot: Bot, name: str, body: std.json.Value) -> bool
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { std.sys.IoError, ConfigProblem }
+{
+    let reason: Option<str> = .None
+    if bot.config.hub.is_empty() {
+        reason = deliver(bot.config, name, body)?
+    } else {
+        let wanted = std.json.object().finish()
+        put(mut wanted, "bot", string(name))
+        put(mut wanted, "body", body.clone())
+        let answer = ask_hub(bot.config, "post", dump(wanted)) ?? std.json.Value.Null
+        if answer.get_view("failed") is .Some(failed) {
+            if !failed.is_null() { reason = .Some(failed.as_str() ?? "failed") }
+        } else {
+            reason = .Some("${bot.config.hub} did not take it")
+        }
+    }
+    let what = "${text_at(body, "status")} ${text_at(body, "threadId")} ${first_chars(text_at(body, "title"), 60)}"
+    if reason is .Some(why) {
+        let failures = (bot.failures.lookup(name) ?? 0) + 1
+        bot.failures.insert(name.clone(), failures)
+        let wait = bot.config.retry
+        for _ in 1..std.num.min(failures, 10) { wait = wait * 2.0 }
+        if wait > 300.0 { wait = 300.0 }
+        bot.retry_at.insert(name.clone(), now() + wait)
+        log("$what not delivered to $name yet ($why), retry in ${whole(wait)} s")
+        return false
+    }
+    let _ = bot.failures.remove(name)
+    let _ = bot.retry_at.remove(name)
+    log("sent $what to $name${if holds(body, "machWroteLast") { ", a person wrote last" } else { "" }}")
+    true
+}
+
+fn Bot.look_around(mut bot: Bot) needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    let due = now() - bot.watched_at >= bot.config.watch
+    if !bot.config.hub.is_empty() {
+        if !due && bot.bots.len() > 0 { return }
+        if ask_hub(bot.config, "watch", "") is .Some(answer) {
+            bot.hub_problem = ""
+            bot.bots = [name.as_str() ?? "" for name in items_at(answer, "bots")]
+        } else {
+            bot.hub_problem = "${bot.config.hub} neodpovídá přes ssh"
+        }
+    } else {
+        bot.bots = keys_of(read_bots(bot.config)?)
+        if !due { return }
+        watch_peers(bot.config)?
+        watch(bot.config)?
+    }
+    put(mut bot.state, "bots", list([string(name) for name in bot.bots]))
+    bot.watched_at = now()
+}
+
+fn Bot.beat(bot: Bot, problem: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let shown = if !bot.hub_problem.is_empty() { bot.hub_problem.clone() } else if problem.starts_with(T3_OFF) { "" } else { problem.clone() }
+    let beat = std.json.object().finish()
+    put(mut beat, "at", std.json.Value.from_f64(now()))
+    put(mut beat, "version", string(VERSION))
+    put(mut beat, "problem", if shown.is_empty() { .Null } else { string(shown) })
+    write_private(heartbeat_path(bot.config), "${dump(beat)}\n")?
+}
+
+fn Bot.round(mut bot: Bot) needs { std.sys.Host, http.Client, crypto.Crypto } fails { T3Unavailable, ConfigProblem, std.sys.IoError } {
+    bot.look_around()?
+    bot.deliver_outbox()?
+    bot.tick()?
+    bot.deliver_outbox()?
+}
+
+pub fn run(move config: Config) -> u8 needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    if !file_exists(config.state_dir) {
+        std.sys.Fs.make_dir_all(std.path.parent(config.state_dir) ?? ".")?
+        std.sys.Fs.create_dir_mode(config.state_dir, 448)?
+    }
+    let lock: std.os.Fd = std.sys.Fs.open("${config.state_dir}/lock", std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let locked = try std.sys.Fs.lock(lock, std.os.FlockMode.ExclusiveNonBlocking)
+    if locked is .Err(_) {
+        std.sys.Stdio.eprintln("another notify-bot already uses ${config.state_dir}")
+        return 1
+    }
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer std.sys.Signals.close(move signals)?
+    let bot = Bot.open(move config)?
+    log("notify-bot $VERSION started on ${bot.config.machine}")
+    let problem = ""
+    bot.beat("")?
+    while true {
+        let failed = try { bot.round()?; "" } catch {
+            T3Unavailable { text } => text.clone(),
+            ConfigProblem { text } => text.clone(),
+            _ => ?
+        }
+        if failed != problem { log(if failed.is_empty() { "working again" } else { failed.clone() }) }
+        problem = failed
+        bot.beat(problem)?
+        if std.sys.Signals.wait(signals, .Some((bot.config.poll * 1000000000.0).to_u64()))? is .Some(_) { break }
+    }
+    bot.save()?
+    bot.t3.close(bot.config)
+    log("notify-bot stopped")
+    0
+}

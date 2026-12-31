@@ -1,0 +1,275 @@
+namespace notify_bot
+
+pub fn member(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) {
+        if found.as_str_view() is .Some(text) {
+            return text.to_owned()
+        }
+    }
+    ""
+}
+
+pub fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(found) { found.as_i64() } else { .None }
+}
+
+pub fn float_at(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) { found.as_f64() } else { .None }
+}
+
+pub fn copy_at(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+pub fn is_set(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) { !found.is_null() } else { false }
+}
+
+pub fn holds(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) { truthy(found) } else { false }
+}
+
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(value) => value,
+        .Number(value) => value.text != "0" && value.text != "0.0",
+        .Str(value) => !value.is_empty(),
+        .List(items) => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+pub fn string(text: str) -> std.json.Value {
+    .Str(text.clone())
+}
+
+pub fn optional(text: Option<str>) -> std.json.Value {
+    match text {
+        .Some(value) => .Str(value.clone()),
+        .None => .Null,
+    }
+}
+
+pub fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    match std.mem.replace(mut v, .Null) {
+        .Object { keys, values } => {
+            let at = keys.len()
+            for i in 0..keys.len() {
+                if keys[i] == key { at = i }
+            }
+            if at < keys.len() {
+                values[at] = move value
+            } else {
+                std.buf.push(mut keys, key.clone())
+                std.buf.push(mut values, move value)
+            }
+            v = .Object { keys: move keys, values: move values }
+        }
+        _ => {
+            v = .Object { keys: std.buf.one(key.clone()), values: std.buf.one(move value) }
+        }
+    }
+}
+
+pub fn drop_key(mut v: std.json.Value, key: str) {
+    match std.mem.replace(mut v, .Null) {
+        .Object { keys, values } => {
+            let kept = std.json.object()
+            for i in 0..keys.len() {
+                if keys[i] != key { kept.push(keys[i], values[i]) }
+            }
+            v = kept.finish()
+        }
+        other => { v = move other }
+    }
+}
+
+pub fn keys_of(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, .. } => [key.clone() for key in keys.view_of()],
+        _ => [],
+    }
+}
+
+pub fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        if found is .List(items) {
+            return [item.clone() for item in items.view_of()]
+        }
+    }
+    []
+}
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List(move items.items)
+}
+
+/// The same text as Python's `json.dumps(v, ensure_ascii=False)`: hashes and files stay compatible.
+pub fn dump(v: std.json.Value, sorted: bool = false) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_json(mut out, v, sorted)
+    out.to_str() ?? ""
+}
+
+fn push_json(mut out: std.bytes.Bytes, v: std.json.Value, sorted: bool) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(value) => out.push_str(if value { "true" } else { "false" }),
+        .Number(value) => out.push_str(value.text),
+        .Str(value) => push_string(mut out, value),
+        .List(items) => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_json(mut out, items[i], sorted)
+            }
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0..keys.len()]
+            if sorted { order.sort_by { a, b => keys[a].cmp(keys[b]) } }
+            out.push_str("{")
+            for n in 0..order.len() {
+                if n > 0 { out.push_str(", ") }
+                push_string(mut out, keys[order[n]])
+                out.push_str(": ")
+                push_json(mut out, values[order[n]], sorted)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+fn push_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            8u8 => out.push_str("\\b"),
+            12u8 => out.push_str("\\f"),
+            _ => {
+                if b < 32 {
+                    out.push_str("\\u00")
+                    out.push_str(std.enc.hex_str([b]))
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+}
+
+/// Cuts after `limit` characters, not bytes.
+pub fn first_chars(text: str, limit: u64) -> str {
+    let seen: u64 = 0
+    for (at, _) in text.char_indices() {
+        if seen == limit { return text[0..at].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+fn first_char(text: str) -> Option<std.text.Char> {
+    for c in text.chars() { return .Some(c) }
+    .None
+}
+
+fn folded(text: str) -> str {
+    let out = ""
+    let held: Option<std.text.Char> = .None
+    for c in text.chars() {
+        if held is .Some(before) {
+            if std.text.compose(before, c) is .Some(joined) {
+                held = .Some(joined)
+                continue
+            }
+            out.push_char(std.text.fold_char(before))
+        }
+        held = .Some(c)
+    }
+    if held is .Some(last) { out.push_char(std.text.fold_char(last)) }
+    out
+}
+
+pub fn match_bot(name: str, bots: Vec<str>) -> Option<str> {
+    let wanted = folded(name)
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for known in bots {
+        let prefix = folded(known)
+        if !wanted.starts_with(prefix) { continue }
+        let after = first_char(wanted[prefix.len()..wanted.len()])
+        let ends = match after { .Some(c) => !std.text.is_alphanumeric(c), .None => true }
+        let length = known.char_count()
+        if ends && (best.is_none() || length > best_len) {
+            best = .Some(known.clone())
+            best_len = length
+        }
+    }
+    best
+}
+
+/// The name in a `Spustil: <name>` line, when it is the first line of `text`.
+pub fn named_bot(text: str) -> Option<str> {
+    let start = text.trim_start()
+    let marker = "spustil:"
+    if start.len() < marker.len() || !start.is_char_boundary(marker.len()) { return .None }
+    if !std.text.eq_ignore_ascii_case(start[0..marker.len()], marker) { return .None }
+    let end = start.find("\n") ?? start.len()
+    if end < marker.len() { return .None }
+    let line = start[marker.len()..end].clone()
+    let from: u64 = 0
+    while from < line.len() && (line.byte(from) == ' ' || line.byte(from) == '\t') { from += 1 }
+    let first = first_char(line[from..line.len()])
+    let first_len = match first {
+        .Some(c) => if std.text.is_whitespace(c) { 0 } else { std.text.scalar_len(line.byte(from)) },
+        .None => 0,
+    }
+    if first_len == 0 { return .None }
+    let to = line.len()
+    while to > from + first_len && (line.byte(to - 1) == ' ' || line.byte(to - 1) == '\t' || line.byte(to - 1) == '\r' || line.byte(to - 1) == '.') {
+        to -= 1
+    }
+    .Some(line[from..to].clone())
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    std.enc.hex_32(h.finish())
+}
+
+pub fn whole(seconds: f64) -> i64 {
+    std.f64.round_ties_even(seconds).to_i64()
+}
+
+pub fn now() -> f64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_f64() / 1000000000.0
+}
+
+pub fn parse_time(text: str) -> f64 {
+    let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0 } }
+    t.ns.to_f64() / 1000000000.0
+}
+
+pub fn local_time(seconds: f64, format: str) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: (seconds * 1000000000.0).to_i64() }
+    let local = std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+    std.time.format_civil(local, format)
+}
+
+pub fn log(message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = "${local_time(now(), "%Y-%m-%d %H:%M:%S")} $message\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => () }
+}

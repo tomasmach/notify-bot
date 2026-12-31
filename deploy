@@ -1,6 +1,6 @@
 #!/bin/bash
-# Tests main and puts it on this machine and on every machine in NOTIFY_PEERS.
-# Usage: ./deploy [machine ...]   ("local" is this machine; run it on the hub)
+# Builds and tests main, then puts it on this machine and on every machine in NOTIFY_PEERS. Run it on the hub.
+# Usage: ./deploy [--python] [machine ...]   ("local" is this machine, --python goes back to the Python version)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -10,45 +10,85 @@ on() {
     if [ "$1" = local ]; then (cd "$HOME" && sh -c "$2"); else ssh -o BatchMode=yes -o ConnectTimeout=8 "$1" "$2"; fi
 }
 
+language=blood
+if [ "${1:-}" = --python ]; then
+    language=python
+    shift
+fi
+
 git fetch -q origin main
 if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     echo "check out a clean, current main first: only main is deployed" >&2
     exit 1
 fi
 
-python3 test_notify_bot.py notify-bot.py
-
-version=$(shasum -a 256 notify-bot.py | cut -c1-12)
-label=$(setting NOTIFY_SERVICE_LABEL)
-backup=".config/notify-bot/backup-$(date +%Y%m%d-%H%M%S)"
-machines=("$@")
-[ $# -gt 0 ] || read -r -a machines <<<"local $(setting NOTIFY_PEERS)"
-failed=()
-
-install_on() {
-    on "$1" 'cat > .local/bin/.notify-bot.new' <notify-bot.py &&
-        on "$1" "set -e
-            mkdir -p -m 700 $backup
-            [ ! -e .local/bin/notify-bot.py ] || cp -p .local/bin/notify-bot.py $backup/
-            chmod 755 .local/bin/.notify-bot.new
-            mv .local/bin/.notify-bot.new .local/bin/notify-bot.py
-            if [ \"\$(uname)\" = Darwin ]; then launchctl kickstart -k gui/\$(id -u)/$label; else systemctl --user restart notify-bot; fi
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-                sleep 2
-                ! grep -q '\"version\": \"$version\"' .local/state/notify-bot/heartbeat.json || exit 0
-            done
-            echo 'the service does not report version $version' >&2
-            exit 1"
-}
-
-for machine in "${machines[@]}"; do
-    if [ "$machine" != local ] && ! on "$machine" true 2>/dev/null; then
-        echo "$machine: off or unreachable, finish later with: ./deploy $machine"
-    elif install_on "$machine"; then
-        echo "$machine: runs $version, previous version in ~/$backup"
+wanted=("$@")
+[ $# -gt 0 ] || read -r -a wanted <<<"local $(setting NOTIFY_PEERS)"
+machines=()
+platforms=()
+for machine in "${wanted[@]}"; do
+    if platform=$(on "$machine" "uname -sm" 2>/dev/null </dev/null); then
+        machines+=("$machine")
+        platforms+=("${platform// /-}")
     else
-        echo "$machine: FAILED"
-        failed+=("$machine")
+        echo "$machine: off or unreachable, finish later with: ./deploy $([ $language = blood ] || echo "--python ")$machine"
     fi
 done
-[ ${#failed[@]} -eq 0 ]
+[ ${#machines[@]} -gt 0 ] || exit 0
+
+if [ $language = blood ]; then
+    here=$(uname -sm | tr ' ' -)
+    # shellcheck disable=SC2046
+    ./build.sh $(printf '%s\n' "$here" "${platforms[@]}" | sort -u)
+    version=$(cat build/version)
+else
+    version=$(shasum -a 256 python/notify-bot.py | cut -c1-12)
+fi
+python3 test_notify_bot.py $language
+
+label=$(setting NOTIFY_SERVICE_LABEL)
+backup=".config/notify-bot/backup-$(date +%Y%m%d-%H%M%S)"
+
+install_on() {
+    local script=notify-bot.py
+    if [ $language = python ]; then
+        script=python/notify-bot.py
+    else
+        on "$1" "cat > .local/bin/.notify-bot.binary" <"build/notify-bot-$2" || return 1
+    fi
+    on "$1" "cat > .local/bin/.notify-bot.script" <$script || return 1
+    on "$1" "
+        restart() {
+            if [ \"\$(uname)\" = Darwin ]; then launchctl kickstart -k gui/\$(id -u)/$label; else systemctl --user restart notify-bot; fi
+        }
+        cd .local/bin && mkdir -p -m 700 ~/$backup || exit 1
+        for file in notify-bot notify-bot.py; do
+            [ ! -e \$file ] || cp -p \$file ~/$backup/ || exit 1
+        done
+        chmod 755 .notify-bot.* || exit 1
+        [ ! -e .notify-bot.binary ] || mv .notify-bot.binary notify-bot || exit 1
+        mv .notify-bot.script notify-bot.py || exit 1
+        restart
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            sleep 2
+            ! grep -q '\"version\": \"$version\"' ~/.local/state/notify-bot/heartbeat.json || exit 0
+        done
+        for file in notify-bot notify-bot.py; do
+            [ -e ~/$backup/\$file ] || continue
+            cp -p ~/$backup/\$file .notify-bot.old && mv .notify-bot.old \$file
+        done
+        restart
+        echo 'the service did not report version $version, the previous version is back' >&2
+        exit 1" </dev/null
+}
+
+failed=0
+for i in "${!machines[@]}"; do
+    if install_on "${machines[$i]}" "${platforms[$i]}"; then
+        echo "${machines[$i]}: runs $language $version, previous version in ~/$backup"
+    else
+        echo "${machines[$i]}: FAILED"
+        failed=1
+    fi
+done
+exit $failed

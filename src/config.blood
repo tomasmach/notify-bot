@@ -1,0 +1,168 @@
+namespace notify_bot
+
+pub struct ConfigProblem { text: str }
+
+pub struct Config {
+    bots_path: str
+    vault: str
+    hub: str
+    peers: Vec<str>
+    watch: f64
+    retry: f64
+    quiet: f64
+    alert_bot: str
+    alert_after: f64
+    machine: str
+    poll: f64
+    stuck: f64
+    t3_home: str
+    runtime: str
+    t3_bin: str
+    state_dir: str
+}
+
+fn setting(env: Vec<(str, str)>, name: str, fallback: str) -> str {
+    let found = fallback.clone()
+    for pair in env {
+        if pair.0 == name { found = pair.1.clone() }
+    }
+    found
+}
+
+fn number(env: Vec<(str, str)>, name: str, fallback: f64) -> f64 fails { ConfigProblem } {
+    let text = setting(env, name, "")
+    if text.is_empty() { return fallback }
+    std.num.parse_f64(text) catch { std.Malformed { .. } => fail ConfigProblem { text: "$name must be a number, not $text" } }
+}
+
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn private_file(path: str) needs { std.sys.Fs } fails { ConfigProblem } {
+    let mode: u16 = try {
+        let real = std.sys.Fs.resolve(path)?
+        std.sys.Fs.stat(real)?.mode
+    } catch { std.sys.IoError { kind, .. } => fail ConfigProblem { text: "$path cannot be read: $kind" } }
+    if mode & 63 != 0 {
+        fail ConfigProblem { text: "$path must be readable only by you: chmod 600 $path" }
+    }
+}
+
+pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temporary = "$path.tmp"
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), std.sys.OpenHow.Truncate, 384)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    if written is .Err(problem) { fail std.sys.IoError { kind: problem.kind, path: problem.path.clone() } }
+    std.sys.Fs.rename(temporary, path)?
+}
+
+pub fn parse_env(text: str) -> Vec<(str, str)> {
+    let values: Vec<(str, str)> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find("=") ?? line.len()
+        if at == line.len() { continue }
+        let name = line[0..at].trim()
+        if name.starts_with("export ") { name = name[7..name.len()].trim() }
+        let value = line[at + 1..line.len()].trim()
+        let size = value.len()
+        if size >= 2 && value.byte(0) == value.byte(size - 1) && (value.byte(0) == '"' || value.byte(0) == '\'') {
+            value = value[1..size - 1].clone()
+        }
+        values.push((move name, move value))
+    }
+    values
+}
+
+fn host_name() -> str needs { std.sys.Process } {
+    let command = std.sys.command("uname")
+    command.args = ["-n"]
+    let out = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return "unknown" }
+    let name = out.stdout.trim()
+    if name.ends_with(".local") { name[0..name.len() - 6].clone() } else { name }
+}
+
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigProblem } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let env_path = std.sys.Env.var("NOTIFY_BOT_ENV") ?? "$home/.config/notify-bot/env"
+    let dir = std.path.parent(env_path) ?? "."
+    let env: Vec<(str, str)> = []
+    if file_exists(env_path) {
+        private_file(env_path)?
+        env = parse_env(read_file(env_path) ?? "")
+    }
+    let t3_home = setting(env, "T3_HOME", "")
+    let base = if t3_home.is_empty() { "$home/.t3" } else { t3_home.clone() }
+    let machine = setting(env, "NOTIFY_MACHINE", "")
+    if machine.is_empty() { machine = host_name() }
+    let t3_bin = setting(env, "T3_BIN", "")
+    if t3_bin.is_empty() { t3_bin = std.sys.which("t3", std.sys.WhichMode.BinaryOnly) ?? "$home/.local/bin/t3" }
+    Config {
+        bots_path: "$dir/bots.json",
+        vault: setting(env, "NOTIFY_VAULT", "$home/Library/Application Support/OpenBot/agent-api-keys/.vault"),
+        hub: setting(env, "NOTIFY_HUB", ""),
+        peers: std.text.split_whitespace(setting(env, "NOTIFY_PEERS", "")),
+        watch: number(env, "NOTIFY_WATCH_SECONDS", 300.0)?,
+        retry: number(env, "NOTIFY_RETRY_SECONDS", 60.0)?,
+        quiet: number(env, "NOTIFY_QUIET_SECONDS", 180.0)?,
+        alert_bot: setting(env, "NOTIFY_ALERT_BOT", ""),
+        alert_after: number(env, "NOTIFY_ALERT_MINUTES", 30.0)? * 60.0,
+        machine,
+        poll: number(env, "NOTIFY_POLL_SECONDS", 15.0)?,
+        stuck: number(env, "NOTIFY_STUCK_MINUTES", 30.0)? * 60.0,
+        t3_home,
+        runtime: "$base/userdata/server-runtime.json",
+        t3_bin,
+        state_dir: setting(env, "NOTIFY_STATE_DIR", "$home/.local/state/notify-bot"),
+    }
+}
+
+pub fn read_bots(config: Config) -> std.json.Value needs { std.sys.Fs } fails { ConfigProblem } {
+    let path = config.bots_path.clone()
+    if !file_exists(path) { return std.json.object().finish() }
+    private_file(path)?
+    let bots = std.json.Value.parse(read_file(path) ?? "") catch {
+        _ => fail ConfigProblem { text: "$path is not valid JSON" }
+    }
+    let good = bots.is_object()
+    for name in keys_of(bots) {
+        if bots.get_view(name) is .Some(entry) {
+            let url_is_text = if entry.get_view("url") is .Some(url) { url.is_str() } else { false }
+            if !url_is_text { good = false }
+        }
+    }
+    if !good { fail ConfigProblem { text: "$path must look like {\"Some Bot\": {\"url\": \"https://...\"}}" } }
+    bots
+}
+
+pub fn bot_key(config: Config, entry: std.json.Value) -> str needs { std.sys.Fs } {
+    let name = "WEBHOOK_SECRET_"
+    for c in text_at(entry, "routine").chars() {
+        if c != '-' { name.push_char(std.text.upper_char(c)) }
+    }
+    let folders = std.sys.Fs.list(config.vault) catch { std.sys.IoError { .. } => return "" }
+    let newest: i64 = -1
+    let key = ""
+    for folder in folders {
+        if folder.name.starts_with(".") { continue }
+        let path = "${config.vault}/${folder.name}/$name"
+        let changed: Option<i64> = try {
+            let real = std.sys.Fs.resolve(path)?
+            std.sys.Fs.stat(real)?.modified.ns
+        }
+        if changed is .Some(at) {
+            if at > newest {
+                newest = at
+                key = (read_file(path) ?? "").trim()
+            }
+        }
+    }
+    key
+}

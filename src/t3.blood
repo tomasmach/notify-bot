@@ -1,0 +1,448 @@
+namespace notify_bot
+
+const PROTOCOL: str = "2026-07-28"
+const HEAD_CHARS: u64 = 200
+const PAGE: u64 = 100
+const RUN_LIMIT: u64 = 50
+const MAX_LINEAGE: u64 = 20
+pub const T3_OFF: str = "T3 server is not running"
+const NOBODY: str = "no Spustil: line in it or its parents"
+
+pub struct T3Unavailable { text: str }
+
+struct Claim { position: i64, name: str }
+
+struct Seen { newest: i64, claims: Vec<Claim> }
+
+pub struct T3 {
+    token: str
+    session_id: str
+    expires_at: f64
+    claims_seen: Map<str, Seen>
+    senders_unreadable: bool
+}
+
+pub fn T3.new() -> T3 {
+    T3 { token: "", session_id: "", expires_at: 0.0, claims_seen: Map.new(), senders_unreadable: false }
+}
+
+fn t3_cli(config: Config, args: Vec<str>) -> str needs { std.sys.Host } fails { T3Unavailable } {
+    let command = std.sys.command(config.t3_bin)
+    command.args = args.clone()
+    if !config.t3_home.is_empty() {
+        command.args.push("--base-dir")
+        command.args.push(config.t3_home.clone())
+    }
+    command.timeout_ns = 120000000000
+    let what = "t3 ${args[0]} ${args[1]} ${args[2]} failed"
+    let out = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, path } => fail T3Unavailable { text: "$what: $path $kind" }
+    }
+    if out.status != std.sys.Exit.Code(0) {
+        fail T3Unavailable { text: "$what: ${first_chars(out.stderr.trim(), 300)}" }
+    }
+    out.stdout.clone()
+}
+
+fn T3.issue_token(mut t3: T3, config: Config) needs { std.sys.Host } fails { T3Unavailable } {
+    let output = t3_cli(config, [
+        "auth", "session", "issue", "--subject", "mcp-client", "--scope", "orchestration:read",
+        "--ttl", "24h", "--label", "notify-bot ${config.machine}", "--json",
+    ])?
+    let issued = std.json.Value.parse(output) catch {
+        _ => fail T3Unavailable { text: "t3 auth session issue did not print JSON" }
+    }
+    let previous = t3.session_id.clone()
+    t3.token = text_at(issued, "token")
+    t3.session_id = text_at(issued, "sessionId")
+    t3.expires_at = parse_time(text_at(issued, "expiresAt"))
+    if !previous.is_empty() { revoke(config, previous) }
+}
+
+fn revoke(config: Config, session: str) needs { std.sys.Host } {
+    let done = try t3_cli(config, ["auth", "session", "revoke", session.clone()])
+    if done is .Err(problem) { log("could not revoke T3 session $session: ${problem.text}") }
+}
+
+pub fn T3.close(t3: T3, config: Config) needs { std.sys.Host } {
+    if !t3.session_id.is_empty() { revoke(config, t3.session_id) }
+}
+
+pub fn origin(config: Config) -> str needs { std.sys.Fs } fails { T3Unavailable } {
+    let runtime = try { std.json.Value.parse(read_file(config.runtime) ?? "")? } catch {
+        _ => fail T3Unavailable { text: "$T3_OFF (${config.runtime})" }
+    }
+    let found = text_at(runtime, "origin")
+    if found.is_empty() { fail T3Unavailable { text: "$T3_OFF (no origin in ${config.runtime})" } }
+    found
+}
+
+fn T3.call(mut t3: T3, config: Config, tool: str, arguments: std.json.Value) -> std.json.Value
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    if t3.token.is_empty() || t3.expires_at - now() < 3600.0 { t3.issue_token(config)? }
+    if post_tool(config, t3.token, tool, arguments)? is .Some(result) { return result.clone() }
+    t3.issue_token(config)?
+    if post_tool(config, t3.token, tool, arguments)? is .Some(result) { return result.clone() }
+    fail T3Unavailable { text: "T3 MCP answered HTTP 401" }
+}
+
+/// `.None` means the token was refused.
+fn post_tool(config: Config, token: str, tool: str, arguments: std.json.Value) -> Option<std.json.Value>
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let info = std.json.object().finish()
+    put(mut info, "name", string("notify-bot"))
+    put(mut info, "version", string("1"))
+    let meta = std.json.object().finish()
+    put(mut meta, "io.modelcontextprotocol/protocolVersion", string(PROTOCOL))
+    put(mut meta, "io.modelcontextprotocol/clientCapabilities", std.json.object().finish())
+    put(mut meta, "io.modelcontextprotocol/clientInfo", move info)
+    let params = std.json.object().finish()
+    put(mut params, "name", string(tool))
+    put(mut params, "arguments", arguments.clone())
+    put(mut params, "_meta", move meta)
+    let body = std.json.object().finish()
+    put(mut body, "jsonrpc", string("2.0"))
+    put(mut body, "id", std.json.Value.from_i64(1))
+    put(mut body, "method", string("tools/call"))
+    put(mut body, "params", move params)
+    let url = "${origin(config)?}/mcp"
+    let reply = try {
+        let request = http.ClientRequest.post(url)
+            .with_header("content-type", "application/json")?
+            .with_header("accept", "application/json, text/event-stream")?
+            .with_header("authorization", "Bearer $token")?
+            .with_header("mcp-method", "tools/call")?
+            .with_header("mcp-name", tool)?
+            .with_header("mcp-protocol-version", PROTOCOL)?
+            .with_bytes_body(std.bytes.of_str(dump(body)))
+            .with_timeout(http.ClientTimeout { connect_ms: 30000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 })
+            .with_max_response_bytes(67108864)
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail T3Unavailable { text: "T3 MCP unreachable (${request_problem(kind)})" },
+        http.ClientError.Response { status, kind, .. } => fail T3Unavailable { text: "T3 MCP answered HTTP $status, $kind" },
+        _ => fail T3Unavailable { text: "T3 MCP request cannot be built" },
+    }
+    if reply.status == 401 { return .None }
+    if !reply.is_ok() { fail T3Unavailable { text: "T3 MCP answered HTTP ${reply.status}" } }
+    let payload = parse_reply(std.text.from_utf8_lossy(reply.body))?
+    let result = copy_at(payload, "result")
+    if payload.get_view("error").is_some() || holds(result, "isError") {
+        let problem = copy_at(payload, "error")
+        if !truthy(problem) { problem = copy_at(result, "content") }
+        fail T3Unavailable { text: "$tool failed: ${first_chars(dump(problem), 300)}" }
+    }
+    if !is_set(result, "structuredContent") { fail T3Unavailable { text: "$tool answered without structuredContent" } }
+    .Some(copy_at(result, "structuredContent"))
+}
+
+/// T3 cuts long texts by UTF-16 units, so half of an emoji can remain at the end. Strict JSON refuses it.
+fn parse_reply(text: str) -> std.json.Value fails { T3Unavailable } {
+    if (try std.json.Value.parse(text)) is .Ok(value) { return value.clone() }
+    std.json.Value.parse(without_half_characters(text)) catch {
+        _ => fail T3Unavailable { text: "T3 MCP unreachable (answer is not JSON)" }
+    }
+}
+
+pub fn without_half_characters(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\\' || i + 1 >= text.len() {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        let unit = escaped_unit(text, i)
+        if unit < 0xD800 || unit > 0xDFFF {
+            out.push_byte(text.byte(i))
+            out.push_byte(text.byte(i + 1))
+            i += 2
+            continue
+        }
+        let next = escaped_unit(text, i + 6)
+        if unit < 0xDC00 && next >= 0xDC00 && next <= 0xDFFF {
+            out.push_str(text[i..i + 12])
+            i += 12
+        } else {
+            out.push_str("\\ufffd")
+            i += 6
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn escaped_unit(text: str, at: u64) -> u32 {
+    if at + 6 > text.len() || text.byte(at) != '\\' || text.byte(at + 1) != 'u' { return 0 }
+    let unit: u32 = 0
+    for i in 2..6u64 {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(at + i)) else { return 0 }
+        unit = unit * 16 + digit.to_u32()
+    }
+    unit
+}
+
+pub fn T3.unsettled_threads(mut t3: T3, config: Config) -> Vec<std.json.Value>
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let threads: Vec<std.json.Value> = []
+    let cursor: std.json.Value = std.json.Value.from_i64(0)
+    while !cursor.is_null() {
+        let arguments = std.json.object().finish()
+        put(mut arguments, "allProjects", .Bool(true))
+        put(mut arguments, "settled", .Bool(false))
+        put(mut arguments, "limit", std.json.Value.from_i64(100))
+        put(mut arguments, "cursor", cursor.clone())
+        let page = t3.call(config, "t3_thread_list", arguments)?
+        for thread in items_at(page, "threads") { threads.push(thread.clone()) }
+        cursor = copy_at(page, "nextCursor")
+    }
+    threads
+}
+
+fn T3.read(
+    mut t3: T3, config: Config, thread_id: str, environment: str, limit: u64, chars: u64, before: Option<std.json.Value>, extra: Vec<(str, std.json.Value)>,
+) -> std.json.Value needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let arguments = std.json.object().finish()
+    put(mut arguments, "threadId", string(thread_id))
+    if !environment.is_empty() { put(mut arguments, "environmentId", string(environment)) }
+    put(mut arguments, "limit", std.json.Value.from_u64(limit))
+    put(mut arguments, "maxCharsPerItem", std.json.Value.from_u64(chars))
+    if before is .Some(position) { put(mut arguments, "beforePosition", position.clone()) }
+    for pair in extra { put(mut arguments, pair.0, pair.1.clone()) }
+    t3.call(config, "t3_thread_read", arguments)?
+}
+
+pub fn T3.last_text(mut t3: T3, config: Config, thread_id: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let items = items_at(t3.read(config, thread_id, "", 1, 4000, .None, [])?, "items")
+    if items.len() > 0 { text_at(items[0], "text") } else { "" }
+}
+
+pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let page = t3.read(config, thread_id, "", 30, 4000, .None, [("view", string("activity"))])?
+    for item in items_at(page, "items") {
+        let kind = text_at(item, "type")
+        if (kind == "user_input_request" || kind == "approval_request") && text_at(item, "status") == "waiting" {
+            let text = text_at(item, "text")
+            let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+            if asked is .Some(request) {
+                if request.is_object() {
+                    return dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
+                }
+            }
+            return text
+        }
+    }
+    t3.last_text(config, thread_id)?
+}
+
+pub fn T3.run_text(mut t3: T3, config: Config, thread_id: str, run_id: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let before: Option<std.json.Value> = .None
+    for _ in 0..5u64 {
+        let page = t3.read(config, thread_id, "", 20, 4000, before, [])?
+        let items = items_at(page, "items")
+        for n in 0..items.len() {
+            let item = items[items.len() - 1 - n].clone()
+            if text_at(item, "type") == "assistant_message" && text_at(item, "runId") == run_id { return text_at(item, "text") }
+        }
+        let earlier = copy_at(page, "earlierPosition")
+        if earlier.is_null() { break }
+        if before is .Some(position) { if position == earlier { break } }
+        before = .Some(earlier)
+    }
+    ""
+}
+
+/// T3 does not return linkedSender from t3_thread_read, only its database tells a bot from a thread on another machine.
+fn T3.from_linked_thread(mut t3: T3, config: Config, message_id: str) -> bool needs { std.sys.Host } {
+    let database = "${std.path.parent(config.runtime) ?? "."}/statev2.sqlite"
+    let command = std.sys.command("sqlite3")
+    let id = std.enc.hex_str(std.bytes.of_str(message_id))
+    command.args = [
+        "-batch", "-readonly", "-init", "/dev/null", "-cmd", ".timeout 5000", database,
+        "SELECT json_extract(payload_json, '$$.linkedSender') IS NOT NULL FROM orchestration_v2_projection_messages WHERE message_id = CAST(x'$id' AS TEXT)",
+    ]
+    command.timeout_ns = 10000000000
+    let problem = ""
+    let answer = try {
+        let out = std.sys.Process.run_status(command)?
+        if out.status != std.sys.Exit.Code(0) { problem = first_chars(out.stderr.trim(), 200) }
+        out.stdout.trim()
+    } catch { std.sys.IoError { kind, path } => { problem = "$path $kind"; "" } }
+    if !problem.is_empty() {
+        if !t3.senders_unreadable { log("cannot tell bots from threads on other machines, treating both as bots: $problem") }
+        t3.senders_unreadable = true
+        return false
+    }
+    answer == "1"
+}
+
+fn T3.written_by_person_or_bot(mut t3: T3, config: Config, item: std.json.Value, environment: str) -> bool needs { std.sys.Host } {
+    if text_at(item, "createdBy") == "user" { return true }
+    let message_id = text_at(item, "messageId")
+    if text_at(item, "creationSource") != "mcp" || holds(item, "senderThreadId") || !message_id.starts_with("message:mcp:") {
+        return false
+    }
+    !environment.is_empty() || !t3.from_linked_thread(config, message_id)
+}
+
+pub struct Snapshot {
+    thread_id: str
+    environment: str
+    thread: std.json.Value
+    runs: Vec<std.json.Value>
+    pages: Vec<std.json.Value>
+}
+
+pub fn ordinal(run: std.json.Value) -> i64 { int_at(run, "ordinal") ?? 0 }
+
+pub fn T3.snapshot(mut t3: T3, config: Config, thread_id: str, environment: str) -> Snapshot
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let first = t3.read(config, thread_id, environment, PAGE, HEAD_CHARS, .None, [("runLimit", std.json.Value.from_u64(RUN_LIMIT))])?
+    let runs: Vec<std.json.Value> = []
+    for run in items_at(first, "recentRuns") {
+        if holds(run, "startedAt") || text_at(run, "status") != "cancelled" { runs.push(run.clone()) }
+    }
+    runs.sort_by { a, b => ordinal(a).cmp(ordinal(b)) }
+    Snapshot {
+        thread_id: thread_id.clone(), environment: environment.clone(), thread: copy_at(first, "thread"), runs: move runs, pages: [first],
+    }
+}
+
+/// The page `index` of messages, newest first; loads older ones only when somebody asks.
+fn Snapshot.page(mut snap: Snapshot, mut t3: T3, config: Config, index: u64) -> Option<Vec<std.json.Value>>
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let count = snap.pages.len()
+    if index == count {
+        let earlier = copy_at(snap.pages[count - 1], "earlierPosition")
+        if earlier.is_null() { return .None }
+        if count > 1 && earlier == copy_at(snap.pages[count - 2], "earlierPosition") { return .None }
+        let older = t3.read(config, snap.thread_id, snap.environment, PAGE, HEAD_CHARS, .Some(earlier), [])?
+        snap.pages.push(move older)
+    }
+    .Some(items_at(snap.pages[index], "items"))
+}
+
+fn is_owner(item: std.json.Value) -> bool {
+    text_at(item, "createdBy") == "user" || text_at(item, "creationSource") == "mcp"
+}
+
+pub fn Snapshot.person_wrote_last(mut snap: Snapshot, mut t3: T3, config: Config, moment: f64) -> bool
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let index: u64 = 0
+    while true {
+        let .Some(items) = snap.page(mut t3, config, index)? else { return false }
+        for n in 0..items.len() {
+            let item = items[items.len() - 1 - n].clone()
+            if text_at(item, "type") == "user_message" && is_owner(item) && parse_time(text_at(item, "updatedAt")) <= moment {
+                return text_at(item, "createdBy") == "user" && named_bot(text_at(item, "text")).is_none()
+            }
+        }
+        index += 1
+    }
+    false
+}
+
+fn position(item: std.json.Value) -> i64 { int_at(item, "position") ?? 0 }
+
+fn T3.claims(mut t3: T3, config: Config, mut snap: Snapshot) -> Vec<str> needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let key = "${snap.environment}\n${snap.thread_id}"
+    let seen = t3.claims_seen.lookup(key) ?? Seen { newest: -1, claims: [] }
+    let page = items_at(snap.pages[0], "items")
+    let rest_seen = page.len() > 0 && position(page[0]) <= seen.newest
+    let found: Vec<Claim> = []
+    let opening: Option<Claim> = .None
+    let index: u64 = 0
+    while index == 0 || !rest_seen {
+        let .Some(items) = snap.page(mut t3, config, index)? else { break }
+        for n in 0..items.len() {
+            let item = items[items.len() - 1 - n].clone()
+            let source = text_at(item, "sourceThreadId")
+            if text_at(item, "type") != "user_message" || (!source.is_empty() && source != snap.thread_id) { continue }
+            let name = named_bot(text_at(item, "text"))
+            opening = .None
+            if name is .Some(text) {
+                if t3.written_by_person_or_bot(config, item, snap.environment) {
+                    found.push(Claim { position: position(item), name: text.clone() })
+                } else {
+                    opening = .Some(Claim { position: position(item), name: text.clone() })
+                }
+            }
+        }
+        index += 1
+    }
+    if rest_seen && is_set(snap.pages[0], "earlierPosition") {
+        for claim in seen.claims {
+            if claim.position < position(page[0]) { found.push(claim.clone()) }
+        }
+    } else if opening is .Some(first) {
+        found.push(first.clone())
+    }
+    let names = [claim.name.clone() for claim in found]
+    let newest = if page.len() > 0 { position(page[page.len() - 1]) } else { -1 }
+    t3.claims_seen.insert(move key, Seen { newest, claims: move found })
+    names
+}
+
+fn T3.own_bot(mut t3: T3, config: Config, mut snap: Snapshot, bots: Vec<str>) -> (Option<str>, Vec<str>)
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let names = t3.claims(config, mut snap)?
+    for name in names {
+        if match_bot(name, bots) is .Some(bot) { return (.Some(bot.clone()), names.clone()) }
+    }
+    (.None, names)
+}
+
+/// The bot that owns the thread, or why nobody does.
+pub fn T3.owner(mut t3: T3, config: Config, mut start: Snapshot, bots: Vec<str>) -> Result<str, str>
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let snap = start.clone()
+    let unknown = ""
+    for _ in 0..MAX_LINEAGE {
+        let (bot, names) = t3.own_bot(config, mut snap, bots)?
+        if bot is .Some(name) { return .Ok(name.clone()) }
+        if unknown.is_empty() && names.len() > 0 { unknown = "${names[0]} is not in bots.json" }
+        if text_at(snap.thread, "createdBy") == "user" {
+            return .Err(if unknown.is_empty() { "started by a person" } else { unknown })
+        }
+        let environment = snap.environment.clone()
+        let parent = text_at(snap.thread, "parentThreadId")
+        if holds(snap.thread, "delegatedFrom") {
+            let delegated = copy_at(snap.thread, "delegatedFrom")
+            environment = text_at(delegated, "environmentId")
+            parent = text_at(delegated, "threadId")
+        }
+        if parent.is_empty() { return .Err(if unknown.is_empty() { NOBODY.clone() } else { unknown }) }
+        snap = t3.snapshot(config, parent, environment) catch {
+            T3Unavailable { text } => {
+                if text.contains("thread_not_found") { return .Err("parent $parent not found") }
+                fail T3Unavailable { text: text.clone() }
+            }
+        }
+    }
+    .Err("lineage too deep")
+}
+
+pub fn T3.reports_to_parent(mut t3: T3, config: Config, mut snap: Snapshot, bots: Vec<str>) -> bool
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    if !holds(snap.thread, "delegatedFrom") && !holds(snap.thread, "parentThreadId") { return false }
+    let (bot, _) = t3.own_bot(config, mut snap, bots)?
+    bot.is_none()
+}

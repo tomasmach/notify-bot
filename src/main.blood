@@ -1,0 +1,156 @@
+namespace notify_bot
+
+const USAGE: str = """
+usage: notify-bot.py [run | check | alerts | post | watch | wake]
+       notify-bot.py add-bot <name> <url> <routineId>
+       notify-bot.py test --bot <name>
+"""
+
+fn check(config: Config) needs { std.sys.Host, http.Client } fails { T3Unavailable, ConfigProblem } {
+    let state = std.json.Value.parse(read_file("${config.state_dir}/state.json") ?? "{}") catch { _ => std.json.object().finish() }
+    let bots = [name.as_str() ?? "" for name in items_at(state, "bots")]
+    if bots.len() == 0 { bots = keys_of(read_bots(config)?) }
+    let t3 = T3.new()
+    let threads = t3.unsettled_threads(config) catch {
+        T3Unavailable { text } => {
+            t3.close(config)
+            fail T3Unavailable { text: text.clone() }
+        }
+    }
+    let names = if bots.len() > 0 { std.text.join(bots, ", ") } else { "none" }
+    say("${config.machine}: ${threads.len()} unsettled T3 threads on ${origin(config)?}; bots: $names")
+    let counts: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for thread in threads {
+        let id = text_at(thread, "threadId")
+        let outcome = try {
+            let snap = t3.snapshot(config, id, "")?
+            match t3.owner(config, mut snap, bots)? {
+                .Ok(name) => "POST to $name",
+                .Err(reason) => "no POST: $reason",
+            }
+        } catch { T3Unavailable { text } => "no POST: cannot tell ($text)" }
+        counts.insert(outcome.clone(), (counts.get(outcome) ?? 0) + 1)
+        say("  ${padded(outcome, 60)} ${padded(id, 24)} ${first_chars(text_at(thread, "title"), 50)}")
+    }
+    t3.close(config)
+    say("summary:")
+    let rows: Vec<(str, u64)> = []
+    counts.for_each { outcome, count => rows.push((outcome.clone(), count)) }
+    rows.sort_by { a, b => b.1.cmp(a.1) }
+    for row in rows {
+        let count = "${row.1}"
+        while count.len() < 4 { count = " $count" }
+        say("  $count  ${row.0}")
+    }
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = first_chars(text, width)
+    for _ in out.char_count()..width { out.push(" ") }
+    out
+}
+
+fn show_alerts(config: Config) needs { std.sys.Host } fails { std.sys.IoError } {
+    let ledger = open_ledger(config)?
+    let alerts = ledger.alerts.clone()
+    close_ledger(config, move ledger)?
+    for key in keys_of(alerts) {
+        let alert = copy_at(alerts, key)
+        let since = local_time(float_at(alert, "since") ?? 0.0, "%Y-%m-%d %H:%M:%S")
+        say("$key: ${text_at(alert, "text")} (since $since, ${if holds(alert, "sent") { "reported" } else { "not reported yet" }})")
+    }
+    if keys_of(alerts).len() == 0 { say("no alerts") }
+}
+
+fn add_bot(config: Config, name: str, url: str, routine: str) -> str needs { std.sys.Host } fails { std.sys.IoError, ConfigProblem } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "the url must start with https://" }
+    let entry = std.json.object().finish()
+    put(mut entry, "url", string(url))
+    put(mut entry, "routine", string(routine))
+    if bot_key(config, entry).is_empty() { return "the OpenBot vault has no key of routine $routine" }
+    let bots = read_bots(config)?
+    put(mut bots, std.text.join(std.text.split_whitespace(name), " "), move entry)
+    write_private(config.bots_path, "${std.json.format_pretty(dump(bots)) ?? dump(bots)}\n")?
+    ""
+}
+
+fn send_test(config: Config, wanted: str) -> str needs { std.sys.Host, http.Client, crypto.Crypto } fails { ConfigProblem } {
+    let .Some(name) = match_bot(wanted, keys_of(read_bots(config)?)) else { return "$wanted is not in ${config.bots_path}" }
+    let body = std.json.object().finish()
+    put(mut body, "test", .Bool(true))
+    put(mut body, "machine", string(config.machine))
+    put(mut body, "note", string("notify-bot test"))
+    let refusal = post(config, name, body)?
+    say("webhook of $name: ${if refusal is .Some(r) { r.reason.clone() } else { "delivered" }}")
+    ""
+}
+
+fn hub_command(config: Config, args: Vec<str>) -> str
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { std.sys.IoError, ConfigProblem, std.Malformed, std.json.Bad }
+{
+    if !config.hub.is_empty() { return "run this on ${config.hub}" }
+    match args[0] {
+        "alerts" => { show_alerts(config)?; "" }
+        "wake" => { wake(config)?; "" }
+        "watch" => {
+            watch(config)?
+            let answer = std.json.object().finish()
+            put(mut answer, "bots", list([string(name) for name in keys_of(read_bots(config)?)]))
+            say(dump(answer))
+            ""
+        }
+        "post" => {
+            let wanted = std.json.Value.parse(std.sys.Stdio.read_all_bytes(67108864)?.to_str()?)?
+            let answer = std.json.object().finish()
+            put(mut answer, "failed", optional(deliver(config, text_at(wanted, "bot"), copy_at(wanted, "body"))?))
+            say(dump(answer))
+            ""
+        }
+        "add-bot" => add_bot(config, args[1], args[2], args[3])?,
+        _ => send_test(config, if args.len() == 3 { args[2].clone() } else { args[1][6..args[1].len()].clone() })?,
+    }
+}
+
+fn understood(args: Vec<str>) -> bool {
+    match args[0] {
+        "run" | "check" | "alerts" | "post" | "watch" | "wake" => args.len() == 1,
+        "add-bot" => args.len() == 4,
+        "test" => (args.len() == 3 && args[1] == "--bot") || (args.len() == 2 && args[1].starts_with("--bot=")),
+        _ => false,
+    }
+}
+
+fn answer(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, crypto.Crypto } {
+    let problem = try {
+        let config = load_config()?
+        match args[0] {
+            "run" => return run(move config)?,
+            "check" => { check(config)?; "" }
+            _ => hub_command(config, args)?,
+        }
+    } catch {
+        ConfigProblem { text } => text.clone(),
+        T3Unavailable { text } => text.clone(),
+        std.sys.IoError { kind, path } => "$path: $kind",
+        std.Malformed { .. } => "the input is not text",
+        _ => "the input is not JSON",
+    }
+    if problem.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(problem)
+    1
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let args = std.os.args()
+        if args.len() == 0 { args.push("run") }
+        if args[0] == "--help" || args[0] == "-h" { say(USAGE.trim()); return 0 }
+        if args[0] == "--version" { say(VERSION); return 0 }
+        if !understood(args) { std.sys.Stdio.eprintln(USAGE.trim()); return 2 }
+        answer(args)
+    }
+}

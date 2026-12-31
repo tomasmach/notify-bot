@@ -1,0 +1,38 @@
+namespace notify_bot
+
+fn named(text: str) -> str { named_bot(text) ?? "-" }
+
+test "the line counts only as the first line of a message" {
+    assert named("Spustil: Garden PM\nudělej") == "Garden PM"
+    assert named("\n  spustil:\tGarden PM . \r\nx") == "Garden PM"
+    assert named("Spustil: Garden PM") == "Garden PM"
+    assert named("Spustil: .") == "."
+    assert named("Spustil:\nGarden PM") == "-"
+    assert named("> Spustil: Garden PM") == "-"
+    assert named("Ahoj\nSpustil: Garden PM") == "-"
+    assert named("") == "-" && named("Spusti") == "-" && named("žžžžž") == "-"
+}
+
+test "a bot is matched by its whole name, whatever the case and the way accents are written" {
+    let bots: Vec<str> = ["Garden", "Garden PM", "Žížala Cofounder"]
+    assert (match_bot("garden pm (píše orchestrátor)", bots) ?? "-") == "Garden PM"
+    assert (match_bot("Garden", bots) ?? "-") == "Garden"
+    assert (match_bot("Gardener", bots) ?? "-") == "-"
+    assert (match_bot("ŽÍŽALA cofounder", bots) ?? "-") == "Žížala Cofounder"
+    assert (match_bot("Z\u{30c}i\u{301}z\u{30c}ala Cofounder", bots) ?? "-") == "Žížala Cofounder"
+}
+
+test "JSON is written the way Python writes it" {
+    let v = std.json.Value.parse("{\"b\":[1,2.50,null,true],\"a\":\"ž\\\"\\\\\\n\\u0001\\u007f\",\"c\":{}}")?
+    assert dump(v) == "{\"b\": [1, 2.50, null, true], \"a\": \"ž\\\"\\\\\\n\\u0001\u{7f}\", \"c\": {}}"
+    assert dump(v, true).starts_with("{\"a\": ")
+    assert dump(std.json.Value.from_f64(1798633750.9591172)) == "1798633750.9591172"
+    put(mut v, "a", .Null)
+    drop_key(mut v, "b")
+    assert dump(v) == "{\"a\": null, \"c\": {}}"
+}
+
+test "text is cut after characters" {
+    assert first_chars("žluťoučký", 3) == "žlu"
+    assert first_chars("ab", 3) == "ab"
+}

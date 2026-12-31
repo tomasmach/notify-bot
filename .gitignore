@@ -5,6 +5,10 @@ heartbeat.json
 alerts.json
 *.log
 *.lock
+!package.lock
 *.sqlite*
 backup-*/
 __pycache__/
+build/
+src/version.blood
+.blood/

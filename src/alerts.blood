@@ -1,0 +1,284 @@
+namespace notify_bot
+
+const STALE_SECONDS: f64 = 900.0
+const REMOTE: str = "/usr/bin/python3 -I .local/bin/notify-bot.py"
+
+/// alerts.json, held under the same lock as in the Python version until `close_ledger`.
+linear struct Ledger { lock: std.os.Fd, before: str, alerts: std.json.Value }
+
+fn open_ledger(config: Config) -> Ledger needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config.state_dir)?
+    let path = "${config.state_dir}/alerts.json"
+    let alerts = std.json.object().finish()
+    let lock: std.os.Fd = std.sys.Fs.open("$path.lock", std.sys.OpenHow.ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)?
+    if read_file(path) is .Some(text) {
+        alerts = std.json.Value.parse(text) catch { _ => std.json.object().finish() }
+    }
+    Ledger { lock: move lock, before: dump(alerts), alerts: move alerts }
+}
+
+fn close_ledger(config: Config, move ledger: Ledger) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Ledger { lock, before, alerts } = move ledger
+    defer std.sys.Fs.close_quiet(move lock)
+    let after = dump(alerts)
+    if after != before { write_private("${config.state_dir}/alerts.json", "$after\n")? }
+}
+
+fn is_due(config: Config, alert: std.json.Value, at: f64) -> bool {
+    !holds(alert, "sent") && at - (float_at(alert, "since") ?? at) >= config.alert_after
+}
+
+fn note(config: Config, mut alerts: std.json.Value, key: str, text: str, at: f64, bots: Option<Vec<str>>) {
+    let known = alerts.get_view(key).is_some()
+    let alert = copy_at(alerts, key)
+    if !text.is_empty() {
+        if !known {
+            alert = std.json.object().finish()
+            put(mut alert, "since", std.json.Value.from_f64(at))
+            put(mut alert, "sent", .Null)
+        }
+        put(mut alert, "text", string(text))
+        if bots is .Some(names) { put(mut alert, "bots", list([string(name) for name in names])) }
+        drop_key(mut alert, "over")
+        put(mut alerts, key, move alert)
+    } else if known && is_due(config, alert, at) {
+        if alert.get_view("over").is_none() { put(mut alert, "over", std.json.Value.from_f64(at)) }
+        put(mut alerts, key, move alert)
+    } else {
+        drop_key(mut alerts, key)
+    }
+}
+
+fn set_alert(config: Config, key: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ledger = open_ledger(config)?
+    note(config, mut ledger.alerts, key, text, now(), .None)
+    close_ledger(config, move ledger)?
+}
+
+fn forget_alerts(config: Config, machine: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ledger = open_ledger(config)?
+    for key in keys_of(ledger.alerts) {
+        let alert = copy_at(ledger.alerts, key)
+        if key.ends_with(":$machine") && !holds(alert, "sent") && !is_due(config, alert, now()) {
+            drop_key(mut ledger.alerts, key)
+        }
+    }
+    close_ledger(config, move ledger)?
+}
+
+fn take_alerts(config: Config, mut alerts: std.json.Value) -> Vec<str> needs { std.sys.Clock } {
+    let taken: Vec<str> = []
+    let at = now()
+    for key in keys_of(alerts) {
+        let alert = copy_at(alerts, key)
+        if !is_due(config, alert, at) { continue }
+        let over = alert.get_view("over").is_some()
+        let since = local_time(float_at(alert, "since") ?? at, "%d. %m. %H:%M")
+        let tail = if over { ", už je to v pořádku" } else { "" }
+        taken.push("${text_at(alert, "text")} (od $since$tail)")
+        if over {
+            drop_key(mut alerts, key)
+        } else {
+            put(mut alert, "sent", std.json.Value.from_f64(at))
+            put(mut alerts, key, move alert)
+        }
+    }
+    taken
+}
+
+pub struct Refusal { reason: str, everyone: bool }
+
+fn flush_alerts(config: Config) needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    if config.alert_bot.is_empty() { return }
+    let ledger = open_ledger(config)?
+    let attempted = ledger.alerts.clone()
+    let texts = take_alerts(config, mut attempted)
+    let text = std.text.join(texts, " ")
+    let sent = try {
+        texts.len() > 0 && post(config, config.alert_bot, alert_body(config, text))?.is_none()
+    }
+    if sent is .Ok(true) { ledger.alerts = move attempted }
+    close_ledger(config, move ledger)?
+    if sent? { log("alert sent to ${config.alert_bot}: $text") }
+}
+
+fn alert_body(config: Config, text: str) -> std.json.Value {
+    let body = std.json.object().finish()
+    put(mut body, "eventId", string(first_chars(sha256_hex(text), 32)))
+    put(mut body, "machine", string(config.machine))
+    put(mut body, "threadId", string("notify-bot"))
+    put(mut body, "projectId", .Null)
+    put(mut body, "title", string("notify-bot: porucha hlášení"))
+    put(mut body, "status", string("error"))
+    put(mut body, "t3Status", string("notify-bot-alert"))
+    put(mut body, "lastMessage", string(text))
+    put(mut body, "machWroteLast", .Bool(false))
+    put(mut body, "spustil", string(config.alert_bot))
+    put(mut body, "link", .Null)
+    body
+}
+
+pub fn post(config: Config, bot: str, body: std.json.Value) -> Option<Refusal>
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { ConfigProblem }
+{
+    let bots = read_bots(config)?
+    let entry = copy_at(bots, bot)
+    if !truthy(entry) { return .Some(Refusal { reason: "not in bots.json", everyone: false }) }
+    let secret = bot_key(config, entry)
+    if secret.is_empty() { return .Some(Refusal { reason: "no key in the OpenBot vault", everyone: false }) }
+    post_webhook(text_at(entry, "url"), secret, body)
+}
+
+fn post_webhook(url: str, secret: str, body: std.json.Value) -> Option<Refusal> needs { std.sys.Host, http.Client, crypto.Crypto } {
+    let seconds = std.time.wall_ns() / 1000000000
+    let delivery = text_at(body, "eventId")
+    if delivery.is_empty() { delivery = std.enc.hex_str(std.sys.Random.bytes(16) ?? Vec.filled(16, 0u8)) }
+    let envelope = std.json.object().finish()
+    put(mut envelope, "type", string("t3.thread"))
+    let utc = std.time.utc(std.time.Timestamp { ns: seconds * 1000000000 })
+    put(mut envelope, "occurredAt", string(std.time.format_civil(utc, "%Y-%m-%dT%H:%M:%SZ")))
+    put(mut envelope, "data", body.clone())
+    let raw = dump(envelope)
+    let refusal: Option<Refusal> = try {
+        let tag = crypto.hmac.sha256(std.bytes.of_str(secret), std.bytes.of_str("$seconds.$delivery.$raw"))?
+        let request = http.ClientRequest.post(url)
+            .with_header("content-type", "application/json")?
+            .with_header("user-agent", "notify-bot")?
+            .with_header("x-openbot-timestamp", "$seconds")?
+            .with_header("x-openbot-delivery-id", delivery)?
+            .with_header("x-openbot-signature", "sha256=${std.enc.hex_str(tag)}")?
+            .with_bytes_body(std.bytes.of_str(raw))
+            .with_timeout(http.ClientTimeout { connect_ms: 20000, headers_ms: 20000, total_ms: 40000, idle_ms: 20000 })
+        let status = http.Client.execute(request)?.status
+        refused_status(status)
+    } catch {
+        http.ClientError.Request { kind, .. } => .Some(Refusal { reason: request_problem(kind), everyone: true }),
+        http.ClientError.Response { status, .. } => refused_status(status),
+        _ => .Some(Refusal { reason: "cannot sign or build the request", everyone: false }),
+    }
+    refusal
+}
+
+fn refused_status(status: u16) -> Option<Refusal> {
+    if status >= 200 && status < 300 { return .None }
+    .Some(Refusal { reason: "HTTP $status", everyone: status >= 500 || status == 429 })
+}
+
+pub fn request_problem(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout { .. } => "timeout",
+        .Connect { detail } => "connection failed: $detail",
+        .Dns { host, .. } => "DNS lookup of $host failed",
+        .Tls { detail, .. } => "TLS failed: $detail",
+        .Transport { detail } => "connection broke: $detail",
+        .BodyRead { detail } => "connection broke: $detail",
+        other => "$other",
+    }
+}
+
+pub fn deliver(config: Config, bot: str, body: std.json.Value) -> Option<str>
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { std.sys.IoError, ConfigProblem }
+{
+    let refusal = post(config, bot, body)?
+    let everyone = if refusal is .Some(r) { r.everyone } else { false }
+    let reason = if refusal is .Some(r) { r.reason.clone() } else { "" }
+    let ledger = open_ledger(config)?
+    let names: Vec<str> = []
+    for name in items_at(copy_at(ledger.alerts, "delivery"), "bots") {
+        let known = name.as_str() ?? ""
+        if known != bot && !names.contains(known) { names.push(known) }
+    }
+    if everyone { names.push(bot.clone()) }
+    names.sort()
+    let silent = if names.len() > 0 {
+        "Webhooky OpenBotu neodpovídají, hlášení čekají ve frontě (${std.text.join(names, ", ")})."
+    } else { "" }
+    note(config, mut ledger.alerts, "delivery", silent, now(), .Some(names))
+    let refused = if !reason.is_empty() && !everyone {
+        "Hlášení pro bota $bot nejdou doručit ($reason), čekají ve frontě."
+    } else { "" }
+    note(config, mut ledger.alerts, "delivery:$bot", refused, now(), .None)
+    close_ledger(config, move ledger)?
+    if reason.is_empty() { .None } else { .Some(reason) }
+}
+
+/// Runs `command` on `host`; `.None` when ssh cannot start or takes over a minute.
+fn ssh(host: str, command: str, input: str) -> Option<std.sys.Output> needs { std.sys.Host } {
+    try {
+        let ssh = std.sys.command("ssh")
+        ssh.args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.clone(), command.clone()]
+        ssh.timeout_ns = 60000000000
+        let child = std.sys.spawn_io(ssh, std.sys.SpawnOptions.piped())?
+        let fed = try child.write_all(std.bytes.of_str(input))
+        if fed is .Err(_) { log("ssh $host closed its input early") }
+        child.close_stdin()
+        child.close()?
+    }
+}
+
+fn ask_hub(config: Config, command: str, input: str) -> Option<std.json.Value> needs { std.sys.Host } {
+    let .Some(out) = ssh(config.hub, "$REMOTE $command", input) else { return .None }
+    let lines = out.stdout.trim_end().lines()
+    if lines.len() == 0 { return .None }
+    try { std.json.Value.parse(lines[lines.len() - 1])? }
+}
+
+fn judge(config: Config, machine: str, beat: Option<std.json.Value>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stopped = true
+    let version = ""
+    let problem = ""
+    if beat is .Some(b) {
+        stopped = now() - (float_at(b, "at") ?? 0.0) > STALE_SECONDS
+        version = text_at(b, "version")
+        problem = text_at(b, "problem")
+    }
+    set_alert(config, "stopped:$machine", if stopped { "Hlídač na stroji $machine stojí." } else { "" })?
+    let other = !stopped && version != VERSION
+    set_alert(config, "version:$machine", if other { "Na stroji $machine běží jiná verze notify-bot." } else { "" })?
+    let broken = !stopped && !problem.is_empty()
+    set_alert(config, "problem:$machine", if broken { "Hlídač na stroji $machine nemůže pracovat: ${first_chars(problem, 150)}" } else { "" })?
+}
+
+pub fn heartbeat_path(config: Config) -> str { "${config.state_dir}/heartbeat.json" }
+
+pub fn watch(config: Config) needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    let beat: Option<std.json.Value> = try { std.json.Value.parse(read_file(heartbeat_path(config)) ?? "")? }
+    judge(config, config.machine, beat)?
+    flush_alerts(config)?
+}
+
+fn watch_peers(config: Config) needs { std.sys.Host } fails { std.sys.IoError } {
+    for peer in config.peers {
+        let answer = ssh(peer, "cat .local/state/notify-bot/heartbeat.json", "")
+        let unreachable = match answer { .Some(out) => out.status == std.sys.Exit.Code(255), .None => true }
+        if unreachable {
+            let refused = if answer is .Some(out) {
+                out.stderr.contains("denied") || out.stderr.contains("verification failed")
+            } else { false }
+            set_alert(config, "refused:$peer", if refused { "Stroj $peer odmítá ssh, hlídač na něm nejde zkontrolovat." } else { "" })?
+            if !refused { forget_alerts(config, peer)? }
+            continue
+        }
+        set_alert(config, "refused:$peer", "")?
+        let text = if answer is .Some(out) { out.stdout.clone() } else { "" }
+        let beat: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+        judge(config, peer, beat)?
+    }
+}
+
+pub fn wake(config: Config) needs { std.sys.Host, http.Client, crypto.Crypto } fails { std.sys.IoError, ConfigProblem } {
+    watch(config)?
+    let ledger = open_ledger(config)?
+    let texts = take_alerts(config, mut ledger.alerts)
+    close_ledger(config, move ledger)?
+    say(std.text.join(texts, "\n"))
+    say(if texts.len() > 0 { "{\"wakeAgent\": true}" } else { "{\"wakeAgent\": false}" })
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => () }
+}
