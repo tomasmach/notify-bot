@@ -1,0 +1,6 @@
+{
+  "Garden PM": {
+    "url": "https://openbot.example.com/webhooks/garden-pm",
+    "routine": "00000000-0000-0000-0000-000000000000"
+  }
+}

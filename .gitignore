@@ -1,0 +1,10 @@
+env
+bots.json
+state.json
+heartbeat.json
+alerts.json
+*.log
+*.lock
+*.sqlite*
+backup-*/
+__pycache__/
