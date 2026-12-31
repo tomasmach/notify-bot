@@ -6,9 +6,22 @@ It is for you if you run T3 Code on one or more of your own machines (macOS or L
 
 ## Which bot gets the report
 
-The first message of the thread must have a line `Spustil: <bot name>` ("Started by"). Names are compared with the bots in `bots.json`. A thread started by a person is not reported to anyone.
+The last bot named in a line `Spustil: <bot name>` ("Started by") in a message that a bot or a person wrote to the thread. The line must be the first line of the message:
 
-A child thread without the line belongs to the bot of its parent.
+```
+Spustil: Garden PM
+
+Fix the watering schedule.
+```
+
+To take a thread over, a bot sends it a message that begins with its own line. It works for threads started by a person too, and it applies to the next report. A person can hand a thread over the same way.
+
+- A thread without the line is not reported to anyone.
+- A message without the line changes nothing. An unknown or misspelled name is skipped, the last known bot stays.
+- Answers of the agent, quotes and sample prompts inside a message and messages from other T3 Code threads do not count.
+- A child thread without its own line belongs to the bot that owns its parent now.
+
+T3 Code does not say in its API that a message came from a thread on another machine, so notify-bot looks it up in the T3 Code database, read-only. If a T3 Code update makes that impossible, the log says `cannot tell bots from threads on other machines` and such messages count as written by a bot. When a thread moves to another machine, T3 Code forgets who wrote its older messages, so every older message that begins with the line counts.
 
 ## What is reported
 

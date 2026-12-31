@@ -1,8 +1,8 @@
 """Dry run of notify-bot.py: three fake machines, fake T3 servers, fake webhooks and fake ssh. Touches nothing real.
 
-Usage: python3 test_notify_bot.py [path to notify-bot.py]   (about a minute, four independent parts at once)
+Usage: python3 test_notify_bot.py [path to notify-bot.py]   (about a minute, five independent parts at once)
 """
-import hashlib, hmac, json, os, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+import hashlib, hmac, json, os, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,6 +51,7 @@ class T3Handler(Quiet):
     def do_POST(self):
         call = json.loads(self.rfile.read(int(self.headers["content-length"])))["params"]
         with self.server.guard:
+            self.server.machine.calls.append(call["name"])
             result = getattr(self.server.machine, call["name"])(call["arguments"])
         if result is None:
             return self.answer(200, {"result": {"isError": True, "content": "thread_not_found"}})
@@ -59,10 +60,13 @@ class T3Handler(Quiet):
 
 class Machine:
     def __init__(self, name):
-        self.name, self.threads, self.process = name, {}, None
+        self.name, self.threads, self.process, self.calls = name, {}, None, []
         self.home = os.path.join(ROOT, "hosts", name)
         for path in (".local/bin", ".config/notify-bot", ".t3/userdata", ".local/state/notify-bot"):
             os.makedirs(os.path.join(self.home, path))
+        self.database = os.path.join(self.home, ".t3/userdata/statev2.sqlite")
+        with sqlite3.connect(self.database) as database:
+            database.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)")
         self.script = os.path.join(self.home, ".local/bin/notify-bot.py")
         shutil.copy(SCRIPT, self.script)
         t3 = os.path.join(self.home, ".local/bin/t3")
@@ -135,9 +139,35 @@ class Machine:
         thread = self.threads.get(arguments["threadId"])
         if thread is None:
             return None
-        items = thread["items"]
-        chosen = items[:1] if arguments.get("afterPosition") == -1 else items[-arguments.get("limit", 100):]
-        return {"thread": self.public(thread), "recentRuns": list(reversed(thread["runs"])), "items": chosen}
+        kinds = ("user_message", "assistant_message")
+        items = [item for item in thread["items"] if arguments.get("view") == "activity" or item["type"] in kinds]
+        before = arguments.get("beforePosition")
+        earlier = [item for item in items if before is None or item["position"] < before]
+        chosen = earlier[-arguments.get("limit", 100):]
+        cut = arguments.get("maxCharsPerItem", 4000)
+        return {
+            "thread": self.public(thread), "recentRuns": list(reversed(thread["runs"])),
+            "items": [{**item, "text": item["text"][:cut]} for item in chosen],
+            "earlierPosition": chosen[0]["position"] if len(chosen) < len(earlier) else None,
+        }
+
+    def add(self, name, kind, text, by="agent", source="provider", moment=None, **fields):
+        items = self.threads[name]["items"]
+        items.append({"type": kind, "createdBy": by, "creationSource": source, "updatedAt": iso(moment or time.time()), "text": text,
+                      "position": items[-1]["position"] + 3 if items else 0, "sourceThreadId": name, **fields})
+
+    def write_message(self, name, text, by="agent", sender="bot", run=None):
+        number = len(self.threads[name]["items"])
+        ids = {"bot": f"message:mcp:client%3A{name}:thread-send:{number}", "linked": f"message:mcp:client%3A{name}:thread-send:{number}",
+               "thread": f"message:mcp:{name}:thread-send:{number}", "launch": f"mcp:launch:{name}"}
+        fields = {"messageId": f"{name}-{number}" if by == "user" else ids[sender], "runId": run or self.threads[name]["runs"][-1]["runId"]}
+        if sender == "thread":
+            fields["senderThreadId"] = "somewhere"
+        if by == "agent":
+            payload = {"linkedSender": {"threadId": "somewhere"}} if sender == "linked" else {}
+            with sqlite3.connect(self.database) as database:
+                database.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)", (fields["messageId"], json.dumps(payload)))
+        self.add(name, "user_message", text, by, "web" if by == "user" else "mcp", **fields)
 
     def thread(self, name, author="Garden PM", parent=None, by="agent"):
         now = time.time()
@@ -146,28 +176,30 @@ class Machine:
             "createdAt": iso(now), "parentThreadId": parent, "pendingBackgroundTasks": [], "runs": [], "items": [],
         }
         first = f"Spustil: {author}\nudělej" if author else "udělej"
-        return self.run(name, first, by=by)
+        return self.run(name, first, by=by, sender="launch")
 
-    def run(self, name, text=None, by="agent", status="running"):
+    def run(self, name, text=None, by="agent", status="running", sender="bot"):
         thread, now = self.threads[name], time.time()
         run = {"runId": f"{name}:{len(thread['runs']) + 1}", "ordinal": len(thread["runs"]) + 1, "status": status,
                "startedAt": None if status == "queued" else iso(now), "completedAt": None}
         if text:
-            thread["items"].append({"type": "user_message", "createdBy": by, "creationSource": "mcp" if by == "agent" else "web",
-                                    "runId": run["runId"], "updatedAt": iso(now), "text": text})
+            self.write_message(name, text, by, sender, run["runId"])
         thread["runs"].append(run)
         return name
 
     def end(self, name, status="completed", text="hotovo", at=None, index=-1):
         run, moment = self.threads[name]["runs"][index], at or time.time()
         if text and run["startedAt"]:
-            self.threads[name]["items"].append({"type": "assistant_message", "createdBy": "agent", "creationSource": "provider",
-                                                "runId": run["runId"], "updatedAt": iso(moment), "text": text})
+            self.add(name, "assistant_message", text, moment=moment, runId=run["runId"])
         run.update(status=status, completedAt=iso(moment))
 
 
 def got(name, status=None):
     return [data for _, data in list(received) if data.get("threadId") == name and status in (None, data["status"])]
+
+
+def told(name):
+    return [bot for bot, data in list(received) if data.get("threadId") == name]
 
 
 def alerts():
@@ -303,6 +335,117 @@ def restart_and_mach(hub, one, two):
     passed("next message sent right after the end: one done instead of two")
 
 
+def handovers(hub, one, two):
+    old, new = "Garden PM", "Žížala Cofounder"
+
+    hub.end(hub.thread("passed on"))
+    wait(lambda: told("passed on") == [old], "end of the first bot")
+    hub.run("passed on", f"Spustil: {new}\npřebírám")
+    hub.end("passed on")
+    hub.thread("while running")
+    time.sleep(1)
+    hub.write_message("while running", f"Spustil: {new}\npřebírám za běhu")
+    hub.end("while running")
+    wait(lambda: told("passed on") == [old, new] and told("while running") == [new], "ends after the handover")
+    hub.run("passed on", "ještě drobnost")
+    hub.end("passed on")
+    wait(lambda: told("passed on") == [old, new, new], "message without the line changes nothing")
+    passed("handover to another bot: the very next end goes to the new bot, also in the middle of a run")
+
+    one.end(one.thread("by person", author=None, by="user"))
+    one.end(one.thread("by person, typo", author="Nikdo", by="user"))
+    one.end(one.thread("by person for a bot", author=new, by="user"))
+    wait(lambda: told("by person for a bot") == [new], "a person starts a thread for a bot")
+    time.sleep(1)
+    assert not told("by person") and not told("by person, typo")
+    one.run("by person", f"Spustil: {old}\npřebírám")
+    one.end("by person")
+    wait(lambda: told("by person") == [old], "bot takes over a person's thread")
+    one.run("by person", f"Spustil: {new}", by="user")
+    one.end("by person")
+    wait(lambda: told("by person") == [old, new], "a person hands their thread over")
+    one.run("by person", "a ještě tohle", by="user")
+    one.end("by person")
+    wait(lambda: told("by person") == [old, new, new], "a person writes after the handover")
+    assert [data["machWroteLast"] for data in got("by person")] == [False, False, True]
+    passed("a person's thread: silent until a bot or a person writes the line; the handover itself is not 'a person wrote last'")
+
+    two.thread("asks", by="user", author=None)
+    two.write_message("asks", f"spustil: {new} ať to dodělá", by="user")
+    two.threads["asks"]["pendingRequestCount"] = 1
+    two.add("asks", "user_input_request", '{"questions": ["A, nebo B?"]}', status="waiting")
+    wait(lambda: got("asks", "waiting"), "question after a person's handover")
+    assert told("asks") == [new]
+    passed("question in a thread a person has just handed over reaches the new bot")
+
+    sample = f"Spustil: {new}\n\nProblém: něco"
+    others = {
+        "typo": ("Spustil: Gardn PM\noprav to", "agent", "bot"), "typo by a person": ("Spustil: Žížalka", "user", "bot"),
+        "empty": ("Spustil:\noprav to", "agent", "bot"), "quote": (f"> Spustil: {new}\n\nco to je?", "agent", "bot"),
+        "sample": (f"Prompt má vypadat takhle:\n\n{sample}", "agent", "bot"), "fenced": (f"```\n{sample}\n```", "agent", "bot"),
+        "other thread": (sample, "agent", "thread"), "thread on another machine": (sample, "agent", "linked"),
+    }
+    for name, (text, by, sender) in others.items():
+        two.thread(name)
+        two.write_message(name, text, by, sender)
+        two.end(name)
+    two.thread("answer")
+    two.end("answer", text=sample)
+    two.run("answer", "díky")
+    two.end("answer", text=sample)
+    two.thread("fork", author=None, by="user")
+    two.threads["fork"]["items"].insert(0, {**two.threads["typo"]["items"][0], "position": -3})
+    two.end("fork")
+    wait(lambda: all(told(name) for name in others) and told("answer"), "nothing lost")
+    time.sleep(2.5)
+    assert all(told(name) == [old] for name in others), {name: told(name) for name in others}
+    assert set(told("answer")) == {old} and not told("fork")
+    passed("typo, quote, sample prompt, agent's answer, other threads and a fork do not change the bot and lose nothing")
+
+    hub.thread("parent")
+    hub.thread("child", author=None, parent="parent")
+    hub.thread("own child", author=old, parent="parent")
+    time.sleep(1)
+    hub.write_message("parent", f"Spustil: {new}\npřebírám")
+    hub.threads["child"]["pendingRequestCount"] = 1
+    hub.add("child", "user_input_request", '{"questions": ["Smím?"]}', status="waiting")
+    wait(lambda: told("child") == [new], "question of a child")
+    hub.threads["child"]["pendingRequestCount"] = 0
+    hub.end("child")
+    hub.end("own child")
+    wait(lambda: told("own child") == [old], "child with its own line")
+    time.sleep(1)
+    assert told("child") == [new] and got("child")[0]["status"] == "waiting"
+    passed("child thread: its end belongs to the parent, its question goes to the bot that owns the parent now")
+
+    one.thread("long")
+    for number in range(450):
+        one.add("long", "assistant_message", f"zpráva {number}", runId="long:1")
+    one.end("long")
+    wait(lambda: told("long") == [old], "first end of a long thread")
+    time.sleep(1)
+    one.calls.clear()
+    one.run("long", "a ještě")
+    time.sleep(1)
+    one.end("long")
+    wait(lambda: told("long") == [old, old], "second end of a long thread")
+    time.sleep(1)
+    reads = one.calls.count("t3_thread_read")
+    assert reads <= 4, reads
+    one.calls.clear()
+    time.sleep(1.5)
+    assert not one.calls.count("t3_thread_read") and one.calls
+    passed(f"thread with 450 messages: the bot is found, next run costs {reads} reads, a quiet thread none")
+
+    before = len(received)
+    for machine in machines.values():
+        machine.stop()
+        machine.start()
+    time.sleep(3)
+    assert len(received) == before, received[before:]
+    passed("restart sends nothing again")
+
+
 def outages(hub, one, two):
     for case, failure in enumerate(("Garden PM", ("Garden PM", 401))):
         received.clear()
@@ -374,7 +517,7 @@ def nothing_leaked(*_):
     passed("no crash, no key in any log, state or config of the machines")
 
 
-PARTS = [threads_and_keys, restart_and_mach, outages, watchers]
+PARTS = [threads_and_keys, restart_and_mach, handovers, outages, watchers]
 
 
 def main(part):

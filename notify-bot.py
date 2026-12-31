@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""notify-bot: one signed JSON POST to the bot that started a T3 Code thread when the thread is done,
+"""notify-bot: one signed JSON POST to the bot that owns a T3 Code thread when the thread is done,
 waiting, failed or stuck.
 
 Usage:
@@ -26,6 +26,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -38,7 +39,9 @@ PROTOCOL = "2026-07-28"
 ACTIVE = {"preparing", "queued", "starting", "running"}
 TERMINAL = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 QUESTIONS = {"user_input_request", "approval_request"}
-SPUSTIL = re.compile(r"^[ \t]*Spustil:[ \t]*(.*?)[ \t.]*$", re.MULTILINE)
+SPUSTIL = re.compile(r"\s*Spustil:[ \t]*(\S.*?)[ \t\r.]*(?:\n|$)", re.IGNORECASE)
+HEAD_CHARS = 200
+PAGE = 100
 MAX_LINEAGE = 20
 RUN_LIMIT = 50
 SEND = "send"
@@ -47,8 +50,7 @@ PAUSE_SECONDS = 300
 STALE_SECONDS = 900
 T3_OFF = "T3 server is not running"
 REMOTE = "/usr/bin/python3 -I .local/bin/notify-bot.py"
-ORPHAN = "no Spustil: line and no parent"
-INHERITED = "no Spustil: line in it or its parents"
+NOBODY = "no Spustil: line in it or its parents"
 
 
 with open(os.path.abspath(__file__), "rb") as source:
@@ -163,9 +165,9 @@ def match_bot(name, bots):
     return None
 
 
-def first_spustil(text):
-    match = SPUSTIL.search(text)
-    return match.group(1) if match and match.group(1) else None
+def named_bot(text):
+    match = SPUSTIL.match(text or "")
+    return match.group(1) if match else None
 
 
 class T3:
@@ -174,8 +176,8 @@ class T3:
         self.token = None
         self.session_id = None
         self.expires_at = 0
-        self.starters = {}
-        self.own_spustil = {}
+        self.claims_seen = {}
+        self.senders_unreadable = False
 
     def t3_cli(self, *args):
         base = ["--base-dir", self.config["t3_home"]] if self.config["t3_home"] else []
@@ -287,64 +289,83 @@ class T3:
         where = {"environmentId": environment} if environment else {}
         return self.call("t3_thread_read", {"threadId": thread_id, **where, **arguments})
 
-    def thread(self, thread_id, environment=None):
-        try:
-            return self.read(thread_id, environment, limit=1, maxCharsPerItem=1)["thread"]
-        except T3Unavailable as error:
-            if "thread_not_found" in str(error):
-                return None
-            raise
-
-    def message_text(self, thread_id, environment=None, **position):
-        items = self.read(thread_id, environment, limit=1, maxCharsPerItem=4000, **position).get("items") or []
+    def message_text(self, thread_id):
+        items = self.read(thread_id, limit=1, maxCharsPerItem=4000).get("items") or []
         return (items[0].get("text") or "") if items else ""
 
-    def starter(self, thread):
-        chain = []
-        cached = False
-        current, environment = thread, None
-        while True:
-            key = (environment, current["threadId"])
-            if key in self.starters:
-                result = self.starters[key]
-                cached = True
-                break
-            chain.append(key)
-            if current.get("createdBy") == "user":
-                result = (None, "started by a person")
-                break
-            name = first_spustil(self.message_text(current["threadId"], environment, afterPosition=-1))
-            if name:
-                result = (name, None)
-                break
-            delegated = current.get("delegatedFrom")
-            if delegated:
-                environment, parent = delegated["environmentId"], delegated["threadId"]
-            else:
-                parent = current.get("parentThreadId")
-            if not parent:
-                result = (None, ORPHAN)
-                break
-            if len(chain) >= MAX_LINEAGE:
-                result = (None, "lineage too deep")
-                break
-            current = self.thread(parent, environment)
-            if current is None:
-                result = (None, f"parent {parent} not found")
-                break
-        for index, key in enumerate(chain):
-            descendant = cached or index < len(chain) - 1
-            no_starter = result[1] in (ORPHAN, INHERITED)
-            self.starters[key] = (None, INHERITED) if descendant and no_starter else result
-        return self.starters[chain[0]] if chain else result
-
-    def reports_to_parent(self, thread):
-        if not (thread.get("delegatedFrom") or thread.get("parentThreadId")):
+    def from_linked_thread(self, message_id):
+        # T3 does not return linkedSender from t3_thread_read, only its database tells a bot from a thread on another machine.
+        path = os.path.join(os.path.dirname(self.config["runtime"]), "statev2.sqlite")
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as database:
+                row = database.execute(
+                    "SELECT json_extract(payload_json, '$.linkedSender') FROM orchestration_v2_projection_messages"
+                    " WHERE message_id = ?",
+                    (message_id,),
+                ).fetchone()
+        except sqlite3.Error as error:
+            if not self.senders_unreadable:
+                log(f"cannot tell bots from threads on other machines, treating both as bots: {error}")
+            self.senders_unreadable = True
             return False
-        thread_id = thread["threadId"]
-        if thread_id not in self.own_spustil:
-            self.own_spustil[thread_id] = bool(first_spustil(self.message_text(thread_id, afterPosition=-1)))
-        return not self.own_spustil[thread_id]
+        return bool(row and row[0])
+
+    def written_by_person_or_bot(self, item, environment):
+        if item.get("createdBy") == "user":
+            return True
+        message_id = item.get("messageId") or ""
+        if item.get("creationSource") != "mcp" or item.get("senderThreadId") or not message_id.startswith("message:mcp:"):
+            return False
+        return environment is not None or not self.from_linked_thread(message_id)
+
+    def claims(self, snap):
+        key = (snap.environment, snap.thread_id)
+        newest_seen, known = self.claims_seen.get(key, (-1, []))
+        page = snap.pages[0].get("items") or []
+        rest_seen = bool(page) and page[0]["position"] <= newest_seen
+        found, opening = [], None
+        for item in reversed(page) if rest_seen else snap.items():
+            if item.get("type") != "user_message" or item.get("sourceThreadId", snap.thread_id) != snap.thread_id:
+                continue
+            opening = (item["position"], named_bot(item.get("text")))
+            if opening[1] and self.written_by_person_or_bot(item, snap.environment):
+                found.append(opening)
+        if rest_seen and snap.pages[0].get("earlierPosition") is not None:
+            found += [claim for claim in known if claim[0] < page[0]["position"]]
+        elif opening and opening[1] and opening not in found:
+            found.append(opening)
+        self.claims_seen[key] = (page[-1]["position"] if page else -1, found)
+        return [name for _, name in found]
+
+    def own_bot(self, snap, bots):
+        names = self.claims(snap)
+        return next(filter(None, (match_bot(name, bots) for name in names)), None), names
+
+    def owner(self, snap, bots):
+        unknown = None
+        for _ in range(MAX_LINEAGE):
+            bot, names = self.own_bot(snap, bots)
+            if bot:
+                return bot, None
+            unknown = unknown or (names and f"{names[0]} is not in bots.json")
+            if snap.thread.get("createdBy") == "user":
+                return None, unknown or "started by a person"
+            delegated = snap.thread.get("delegatedFrom")
+            environment = delegated["environmentId"] if delegated else snap.environment
+            parent = delegated["threadId"] if delegated else snap.thread.get("parentThreadId")
+            if not parent:
+                return None, unknown or NOBODY
+            try:
+                snap = Snapshot(self, parent, environment)
+            except T3Unavailable as error:
+                if "thread_not_found" in str(error):
+                    return None, f"parent {parent} not found"
+                raise
+        return None, "lineage too deep"
+
+    def reports_to_parent(self, snap, bots):
+        has_parent = snap.thread.get("delegatedFrom") or snap.thread.get("parentThreadId")
+        return bool(has_parent) and not self.own_bot(snap, bots)[0]
 
     def pending_question(self, thread_id):
         for item in self.read(thread_id, limit=30, maxCharsPerItem=4000, view="activity").get("items") or []:
@@ -584,9 +605,9 @@ def wake(config):
 
 
 class Snapshot:
-    def __init__(self, t3, thread_id):
-        first = t3.read(thread_id, limit=100, maxCharsPerItem=1, runLimit=RUN_LIMIT)
-        self.t3, self.thread_id, self.thread = t3, thread_id, first["thread"]
+    def __init__(self, t3, thread_id, environment=None):
+        first = t3.read(thread_id, environment, limit=PAGE, maxCharsPerItem=HEAD_CHARS, runLimit=RUN_LIMIT)
+        self.t3, self.thread_id, self.environment, self.thread = t3, thread_id, environment, first["thread"]
         begun = [run for run in first.get("recentRuns") or [] if run.get("startedAt") or run["status"] != "cancelled"]
         self.runs = sorted(begun, key=lambda run: run.get("ordinal", 0))
         self.pages = [first]
@@ -598,14 +619,16 @@ class Snapshot:
                 earlier = self.pages[-1].get("earlierPosition")
                 if earlier is None or (len(self.pages) > 1 and earlier == self.pages[-2].get("earlierPosition")):
                     return
-                self.pages.append(self.t3.read(self.thread_id, limit=100, maxCharsPerItem=1, beforePosition=earlier))
+                self.pages.append(self.t3.read(
+                    self.thread_id, self.environment, limit=PAGE, maxCharsPerItem=HEAD_CHARS, beforePosition=earlier,
+                ))
             yield from reversed(self.pages[index].get("items") or [])
             index += 1
 
     def person_wrote_last(self, moment):
         for item in self.items():
             if item.get("type") == "user_message" and is_owner(item) and parse_time(item["updatedAt"]) <= moment:
-                return item.get("createdBy") == "user"
+                return item.get("createdBy") == "user" and not named_bot(item.get("text"))
         return False
 
 
@@ -772,11 +795,12 @@ class Bot:
         entry["questionSeen"] = entry["marker"]
 
     def decide(self, thread, entry, now, snap):
-        bot, reason = self.destination(thread, entry, now)
+        if self.t3.reports_to_parent(snap, self.bots):
+            bot, reason = None, "its parent thread gets the result"
+        else:
+            bot, reason = self.destination(thread, entry, now, snap)
         if bot is None and reason is None:
             return False
-        if not reason and self.t3.reports_to_parent(thread):
-            reason = "its parent thread gets the result"
         if "anchor" in entry:
             entry["through"] = resolve(entry.pop("anchor"), snap.runs)
             entry["throughRun"] = next((run["runId"] for run in snap.runs if run["ordinal"] == entry["through"]), None)
@@ -829,29 +853,27 @@ class Bot:
             else:
                 blocked.add(bot)
 
-    def destination(self, thread, entry, now):
+    def destination(self, thread, entry, now, snap):
         if now < entry.get("retryStarter", 0):
             return None, None
         try:
-            name, reason = self.t3.starter(thread)
+            bot, reason = self.t3.owner(snap, self.bots)
         except T3Unavailable as error:
             entry["retryStarter"] = now + 300
-            log(f"cannot tell who started {thread['threadId']} yet, trying again in 5 min: {error}")
+            log(f"cannot tell whose {thread['threadId']} is yet, trying again in 5 min: {error}")
             return None, None
         entry.pop("retryStarter", None)
-        bot = match_bot(name, self.bots) if name else None
-        if name and not bot:
-            reason = f"{name} is not in bots.json"
         return bot, reason
 
     def notify_state(self, thread, entry, status, now):
         thread_id = thread["threadId"]
-        bot, reason = self.destination(thread, entry, now)
+        snap = Snapshot(self.t3, thread_id)
+        bot, reason = self.destination(thread, entry, now, snap)
         if bot is None and reason is None:
             return False
         if not reason and now < self.retry_at.get(bot, 0):
             return False
-        if not reason and Snapshot(self.t3, thread_id).person_wrote_last(float("inf")):
+        if not reason and snap.person_wrote_last(float("inf")):
             reason = "a person wrote last"
         if reason:
             log(f"not sent {status} {thread_id} {thread['title'][:60]}: {reason}")
@@ -958,14 +980,10 @@ def check(config):
         print(f"{config['machine']}: {len(threads)} unsettled T3 threads on {t3.origin()}; bots: {', '.join(bots) or 'none'}")
         for thread in threads:
             try:
-                name, reason = t3.starter(thread)
+                bot, reason = t3.owner(Snapshot(t3, thread["threadId"]), bots)
             except T3Unavailable as error:
-                name, reason = None, f"cannot tell ({error})"
-            bot = match_bot(name, bots) if name else None
-            if bot:
-                outcome = f"POST to {bot}"
-            else:
-                outcome = "no POST: " + (reason or f"{name} is not in bots.json")
+                bot, reason = None, f"cannot tell ({error})"
+            outcome = f"POST to {bot}" if bot else f"no POST: {reason}"
             counts[outcome] = counts.get(outcome, 0) + 1
             print(f"  {outcome[:60]:60} {thread['threadId'][:24]:24} {thread['title'][:50]}")
     finally:
