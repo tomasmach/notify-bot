@@ -42,9 +42,9 @@ A captain (T3 Code, Settings, Labs) is a thread that only starts and runs other 
 
 The bot of a captain hears:
 
-- `done` once, after all its threads are finished and no question is open. What it writes meanwhile is not reported.
+- `done` once, after all its threads are finished and all its questions are answered, on the card or by a message. What it writes meanwhile is not reported.
 - `waiting` at once when the captain asks, with the question in `lastMessage`, even if its threads still work.
-- `error` and `stuck` of the captain itself. Waiting for its threads is not `stuck`.
+- `error` and `stuck` of the captain itself. Waiting for its threads is not `stuck`. An `error` waits for its threads too, because T3 Code wakes the captain when they end.
 
 Threads under a captain are silent, also on another machine and with their own `Spustil:` line. T3 Code tells the captain when they end, fail or ask. The rest goes to the bot of the captain:
 
@@ -52,11 +52,13 @@ Threads under a captain are silent, also on another machine and with their own `
 - a question that nobody has answered for 30 minutes, because a captain leaves questions for a person open and says nothing,
 - on another machine, the end of a run that somebody else than the captain started.
 
+A run that another T3 Code thread starts in a thread of a captain is not reported, it is up to that thread. When the machine of a captain is off, a thread that it may have delegated waits with its reports until the machine is back.
+
 A captain without a bot, and its threads, are not reported to anyone. A captain that was settled after its work and got more is not watched until it writes or asks, because T3 Code keeps it settled. If it fails before that, nobody hears it.
 
 T3 Code tells only its database who is a captain. If a T3 Code update makes that impossible, the log says `cannot tell which threads have a captain` and all threads are reported as if they had none.
 
-The Python version has no `captain` command, reports the end of a thread that a captain took over to the bot in its own line too, sends `done` next to an open question of a captain and does not pass on what the captain cannot hear.
+The Python version has no `captain` command, reports the end of a thread that a captain took over to the bot in its own line too, sends questions of its threads to the bot at once, sends `done` next to an open question, misses a question asked while another one is open or after an answered card, and does not pass on what the captain cannot hear.
 
 ## Webhook
 

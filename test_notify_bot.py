@@ -59,8 +59,8 @@ class T3Handler(Quiet):
         with self.server.guard:
             self.server.machine.calls.append(call["name"])
             result = getattr(self.server.machine, call["name"])(call["arguments"])
-        if result is None:
-            return self.answer(200, {"result": {"isError": True, "content": "thread_not_found"}})
+        if result is None or isinstance(result, str):
+            return self.answer(200, {"result": {"isError": True, "content": result or "thread_not_found"}})
         self.answer(200, {"result": {"structuredContent": result}})
 
     def do_GET(self):
@@ -87,7 +87,7 @@ class T3Handler(Quiet):
 class Machine:
     def __init__(self, name):
         self.name, self.threads, self.process, self.calls = name, {}, None, []
-        self.mode, self.commands = "works", []
+        self.mode, self.commands, self.unreachable = "works", [], {}
         self.home = os.path.join(ROOT, "hosts", name)
         for path in (".local/bin", ".config/notify-bot", ".t3/userdata", ".local/state/notify-bot"):
             os.makedirs(os.path.join(self.home, path))
@@ -180,6 +180,8 @@ class Machine:
 
     def t3_thread_read(self, arguments):
         if arguments.get("environmentId") not in (None, self.name):
+            if arguments["environmentId"] in self.unreachable:
+                return self.unreachable[arguments["environmentId"]]
             return machines[arguments["environmentId"]].t3_thread_read({**arguments, "environmentId": None})
         thread = self.threads.get(arguments["threadId"])
         if thread is None:
@@ -263,6 +265,12 @@ class Machine:
         for item in self.threads[name]["items"]:
             if item.get("status") == "waiting":
                 item["status"] = "completed"
+
+    def answer_card(self, name, text):
+        self.answered(name)
+        self.run(name)
+        self.add(name, "user_message", text, by="user", source="server", messageId="async-answer:runtime-request:captain:1",
+                 runId=self.threads[name]["runs"][-1]["runId"])
 
     def waits_for(self, name, *children):
         self.threads[name]["pendingBackgroundTasks"] = [{"kind": "subagent", "childThreadId": child} for child in children]
@@ -680,7 +688,7 @@ def captain_command(hub, one, two):
     one.write(".t3/userdata/settings.json", '{"captainsEnabled": false}')
     assert "captains are off" in refusal(hub, "refused")
     assert not one.threads["refused"].get("captain")
-    assert "no machine has the thread" in refusal(hub, "unknown") and "run this on hub" in refusal(one, "on-a-spoke")
+    assert "the thread was not found" in refusal(hub, "unknown") and "run this on hub" in refusal(one, "on-a-spoke")
     assert "is not a thread ID" in refusal(hub, "x'; touch y")
     switch("spoke2", False)
     assert "spoke2 cannot be reached" in refusal(hub, "on-a-spoke")
@@ -749,6 +757,35 @@ def captain_reports(hub, one, two):
     wait(lambda: len(got("captain", "done")) == 2, "end after the answer")
     time.sleep(1)
     assert len(got("captain")) == 3 and got("captain")[-1]["lastMessage"] == "nasazeno"
+
+    hub.captain("talks")
+    hub.asks("talks", "První?")
+    wait(lambda: len(got("talks")) == 1, "first question")
+    hub.asks("talks", "Druhá?")
+    wait(lambda: len(got("talks")) == 2, "second question while the first is open")
+    hub.end("talks", text="čekám")
+    time.sleep(3)
+    hub.run("talks", "Spustil: Garden PM\nano, obojí")
+    hub.says("talks", "Jdu na to.")
+    hub.end("talks", text="obojí hotovo")
+    wait(lambda: got("talks", "done"), "answer written as a message, T3 leaves the questions open")
+    hub.run("talks", "a ještě")
+    hub.asks("talks", "První?")
+    wait(lambda: len(got("talks", "waiting")) == 3, "the same question again")
+    hub.end("talks", text="čekám")
+    hub.answer_card("talks", "ano")
+    hub.asks("talks", "Čtvrtá?")
+    wait(lambda: len(got("talks", "waiting")) == 4, "question after an answered card")
+    hub.end("talks", text="čekám")
+    hub.answer_card("talks", "ano")
+    hub.end("talks", text="úplně vše")
+    wait(lambda: len(got("talks", "done")) == 2, "end after an answered card")
+    time.sleep(3)
+    assert [(d["status"], d["lastMessage"], d["machWroteLast"]) for d in got("talks")] == [
+        ("waiting", "První?", False), ("waiting", "Druhá?", False), ("done", "obojí hotovo", False),
+        ("waiting", "První?", False), ("waiting", "Čtvrtá?", False), ("done", "úplně vše", False)], got("talks")
+    passed("captain: more questions, each once, answered by a message or on the card, never lose the end")
+
     hub.end(hub.run("captain", "a dál"), "failed", text=None)
     wait(lambda: got("captain", "error"), "failed captain")
     passed("captain: question at once and once, no done while it is open, then one done; its own failure is reported")
@@ -806,6 +843,20 @@ def captains_elsewhere(hub, one, two):
     time.sleep(3)
     assert told("taken") == [old]
     passed("captain on another machine: its threads are silent, only what T3 does not tell it goes to its bot")
+
+    for name, problem in (("off", '{"code":"orchestration_error"}'), ("unlinked", '{"code":"invalid_request"}')):
+        two.thread(name, author=new)
+        two.threads[name]["delegatedFrom"] = {"environmentId": name, "threadId": "captain", "title": "captain"}
+        two.store(name)
+        two.unreachable[name] = problem
+    time.sleep(1)
+    two.end("off")
+    two.end("unlinked")
+    wait(lambda: told("unlinked") == [new], "thread from a machine that is not linked any more")
+    two.calls.clear()
+    time.sleep(2)
+    assert not told("off") and set(two.calls) == {"t3_thread_list"}, (told("off"), two.calls)
+    passed("machine of a possible captain is off: nobody is told before it is clear whose the thread is")
 
     two.stop()
     two.configure({**two.settings, "NOTIFY_STUCK_MINUTES": "0.1"})

@@ -18,7 +18,7 @@ pub fn captain(config: Config, thread_id: str) -> u8
         .Refused(text) => { std.sys.Stdio.eprintln("${config.machine}: $text"); return 1 }
         .NotHere => (),
     }
-    let missed: Vec<str> = [if config.hub.is_empty() { "no machine has the thread" } else { "the thread is not on ${config.machine}, run this on ${config.hub}" }]
+    let missed: Vec<str> = [if config.hub.is_empty() { "the thread was not found" } else { "the thread is not on ${config.machine}, run this on ${config.hub}" }]
     for peer in config.peers {
         let .Some(out) = ssh(peer, "$REMOTE captain '$thread_id'", "") else {
             std.sys.Stdio.eprintln("$peer did not answer in time, look at the thread in T3 before you try again")
