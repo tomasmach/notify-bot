@@ -269,9 +269,10 @@ class Machine:
     def asks(self, name, text, kind="user_input_request"):
         self.threads[name]["pendingRequestCount"] = 1
         questions = [{"id": "question", "question": text}]
+        stored = {"questions": questions} if kind == "user_input_request" else {"prompt": text}
         with sqlite3.connect(self.database) as database:
             database.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, 'waiting', ?)",
-                             (name, kind, json.dumps({"startedAt": iso(time.time()), "questions": questions})))
+                             (name, kind, json.dumps({"startedAt": iso(time.time()), **stored})))
         self.add(name, kind, json.dumps(questions, separators=(",", ":"), ensure_ascii=False), status="waiting")
 
     def answered(self, name):
@@ -816,6 +817,15 @@ def captain_reports(hub, one, two):
     time.sleep(3)
     assert [(d["status"], d["lastMessage"]) for d in got("quick")] == [("waiting", "Smím?"), ("done", "čekám")], got("quick")
     passed("captain: a question is not lost when the webhook is down and the captain works on")
+
+    hub.captain("needs approval")
+    hub.asks("needs approval", "Spustit deploy?", kind="approval_request")
+    wait(lambda: got("needs approval"), "approval a captain needs")
+    hub.answered("needs approval")
+    hub.end("needs approval")
+    wait(lambda: got("needs approval", "done"), "end after the approval")
+    assert [(d["status"], d["lastMessage"]) for d in got("needs approval")] == [("waiting", "Spustit deploy?"), ("done", "hotovo")]
+    passed("captain: a request for approval is reported like a question")
 
     hub.end(hub.run("captain", "a dál"), "failed", text=None)
     wait(lambda: got("captain", "error"), "failed captain")
