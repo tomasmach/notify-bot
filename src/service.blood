@@ -207,7 +207,9 @@ fn Bot.track(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at
         drop_key(mut entry, "questionOpen")
         drop_key(mut entry, "looked")
     }
-    if entry.get_view("anchor").is_some() || (latest != copy_at(entry, "throughRun") && look != copy_at(entry, "looked")) {
+    if !asks(thread) { drop_key(mut entry, "questionAnswered") }
+    let unchecked = entry.get_view("anchor").is_some() || (latest != copy_at(entry, "throughRun") && look != copy_at(entry, "looked"))
+    if unchecked && at >= (float_at(entry, "retryStarter") ?? 0.0) {
         let checked = try {
             let snap = if given is .Some(ready) { ready.clone() } else { bot.t3.snapshot(bot.config, id, "")? }
             note_busy_end(mut entry, snap.thread)
@@ -224,9 +226,14 @@ fn Bot.track(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at
             }
         }
     }
-    let status = classify(thread, at - (float_at(entry, "since") ?? at), bot.config.stuck)
+    if asks(thread) { bot.notify_question(thread, mut entry, at)? }
+    let shown = thread.clone()
+    if holds(entry, "questionAnswered") {
+        drop_key(mut shown, "waitingForInput")
+        drop_key(mut shown, "pendingRequestCount")
+    }
+    let status = classify(shown, at - (float_at(entry, "since") ?? at), bot.config.stuck)
     if status == "running" { put(mut entry, "sent", .Null) }
-    if status == "waiting" { bot.notify_question(thread, mut entry, at)? }
     let key = list([string(status), latest.clone()])
     if status == "stuck" && copy_at(entry, "sent") != key {
         // A provider subagent can wait a long time for a free slot; its parent thread watches it.
@@ -250,34 +257,87 @@ fn Bot.notify_question(mut bot: Bot, thread: std.json.Value, mut entry: std.json
     if copy_at(entry, "questionSeen") == marker { return }
     let overdue = at - (float_at(entry, "since") ?? at) >= bot.config.stuck
     if !overdue && copy_at(entry, "captainAsked") == marker { return }
+    let .Some(place) = bot.place(thread, mut entry, at, true) else { return }
+    if place.is_captain {
+        bot.notify_captain_questions(thread, mut entry, at)?
+        return
+    }
     let id = text_at(thread, "threadId")
-    let question = bot.t3.pending_question(bot.config, id, int_at(entry, "questionAt")) catch {
+    let question = bot.t3.pending_question(bot.config, id) catch {
         T3Unavailable { text } => {
             log("question of $id not read yet: $text")
             return
         }
     }
-    if question.position is .Some(position) { put(mut entry, "questionAt", std.json.Value.from_i64(position)) }
-    let asked = first_chars(sha256_hex(question.text), 32)
-    let known_run = text_at(entry, "asked") == "run:${text_at(thread, "latestRunId")}"
-    if known_run && question.asked_at <= (float_at(entry, "askedBefore") ?? std.f64.INFINITY) { put(mut entry, "asked", string(asked)) }
+    let asked = question_hash(question)
+    if asked_before(entry, thread, question) { put(mut entry, "asked", string(asked)) }
     if text_at(entry, "asked") != asked {
-        if !overdue && question.kind == "user_input_request" && bot.captain_answers(thread)? {
-            log("not sent waiting $id ${short_title(thread)}: its captain was asked")
-            put(mut entry, "captainAsked", move marker)
-            return
+        if !overdue && !place.captain.is_empty() && question.kind == "user_input_request" {
+            let snap = bot.t3.snapshot(bot.config, id, "")?
+            if bot.t3.captain_hears(bot.config, mut snap, place)? {
+                log("not sent waiting $id ${short_title(thread)}: its captain was asked")
+                put(mut entry, "captainAsked", move marker)
+                return
+            }
         }
-        if !bot.notify_state(thread, mut entry, "waiting", question.text, at)? { return }
+        if !bot.notify_state(thread, mut entry, "waiting", "", at)? { return }
     }
     put(mut entry, "asked", string(asked))
     put(mut entry, "questionSeen", move marker)
 }
 
-fn Bot.captain_answers(mut bot: Bot, thread: std.json.Value) -> bool needs { std.sys.Host, http.Client } fails { T3Unavailable } {
-    let place = bot.t3.place(bot.config, thread, false)
-    if place.captain.is_empty() { return false }
-    let snap = bot.t3.snapshot(bot.config, text_at(thread, "threadId"), "")?
-    bot.t3.captain_hears(bot.config, snap, place)
+fn question_hash(question: Question) -> str { first_chars(sha256_hex(question.text), 32) }
+
+/// Whether the question is older than the first look at its thread.
+fn asked_before(entry: std.json.Value, thread: std.json.Value, question: Question) -> bool {
+    text_at(entry, "asked") == "run:${text_at(thread, "latestRunId")}" && question.asked_at <= (float_at(entry, "askedBefore") ?? std.f64.INFINITY)
+}
+
+/// A captain works on after it asks, so it can have more open questions and they scroll away. Their positions tell the new ones.
+fn Bot.notify_captain_questions(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64)
+    needs { std.sys.Host, http.Client, crypto.Crypto }
+    fails { T3Unavailable, ConfigProblem, std.sys.IoError }
+{
+    let id = text_at(thread, "threadId")
+    let open = bot.t3.open_questions(bot.config, id, 100) catch {
+        T3Unavailable { text } => {
+            log("questions of $id not read yet: $text")
+            return
+        }
+    }
+    let last = int_at(entry, "questionAt") ?? -1
+    let reported_by_python = text_at(entry, "asked") != text_at(entry, "questionHash")
+    for question in open {
+        let reported = reported_by_python && text_at(entry, "asked") == question_hash(question)
+        if reported || asked_before(entry, thread, question) { last = std.num.max(last, question.position) }
+    }
+    let fresh = [question_words(question.text) for question in open if question.position > last]
+    if fresh.len() > 0 {
+        if !bot.notify_state(thread, mut entry, "waiting", std.text.join(fresh, " "), at)? { return }
+        drop_key(mut entry, "questionAnswered")
+    }
+    if open.len() > 0 {
+        let newest = open[open.len() - 1].clone()
+        put(mut entry, "questionAt", std.json.Value.from_i64(std.num.max(last, newest.position)))
+        put(mut entry, "questionHash", string(question_hash(newest)))
+        put(mut entry, "asked", string(question_hash(newest)))
+    }
+    put(mut entry, "questionSeen", copy_at(entry, "marker"))
+}
+
+/// `.None` when the machine of a possible captain does not answer.
+fn Bot.place(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, at: f64, asking: bool) -> Option<Place>
+    needs { std.sys.Host, http.Client }
+{
+    if at < (float_at(entry, "retryStarter") ?? 0.0) { return .None }
+    let place = bot.t3.place(bot.config, thread, asking) catch {
+        T3Unavailable { text } => {
+            put(mut entry, "retryStarter", std.json.Value.from_f64(at + 300.0))
+            log("cannot tell whether ${text_at(thread, "threadId")} has a captain yet, trying again in 5 min: $text")
+            return .None
+        }
+    }
+    .Some(place)
 }
 
 struct Destination { bot: str, reason: str }
@@ -308,9 +368,9 @@ fn Bot.decide(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, a
     let id = text_at(thread, "threadId")
     let runs = snap.runs.clone()
     let asking = asks(thread) || asks(snap.thread)
-    let place = bot.t3.place(bot.config, snap.thread, asking)
+    let .Some(place) = bot.place(snap.thread, mut entry, at, asking) else { return false }
     let target = Destination { bot: "", reason: "" }
-    if !place.captain.is_empty() && bot.t3.captain_hears(bot.config, snap, place) {
+    if !place.captain.is_empty() && bot.t3.captain_hears(bot.config, mut snap, place)? {
         target.reason = "its captain gets the result"
     } else if place.captain.is_empty() && bot.t3.reports_to_parent(bot.config, mut snap, bot.bots)? {
         target.reason = "its parent thread gets the result"
@@ -327,6 +387,13 @@ fn Bot.decide(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, a
             if ordinal(run) == through { put(mut entry, "throughRun", copy_at(run, "runId")) }
         }
     }
+    let unanswered = false
+    if place.is_captain && asking {
+        let last_question = int_at(entry, "questionAt") ?? -1
+        for question in bot.t3.open_questions(bot.config, id, 100)? { last_question = std.num.max(last_question, question.position) }
+        unanswered = bot.t3.last_word(bot.config, snap) < last_question
+        put(mut entry, "questionAnswered", .Bool(!unanswered))
+    }
     for i in 0..runs.len() {
         let run = runs[i].clone()
         if ordinal(run) <= (int_at(entry, "through") ?? 0) { continue }
@@ -338,9 +405,9 @@ fn Bot.decide(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Value, a
         let was_busy = items_at(entry, "busyEnds").contains(copy_at(run, "runId"))
         let status = text_at(run, "status")
         // A captain asks without stopping its turn, so its run can end before anybody answers.
-        let unanswered = place.is_captain && asking && status == "completed" && following.is_none()
-        if unanswered { put(mut entry, "questionOpen", .Bool(true)) }
-        let waits = unanswered || busy(thread) || busy(snap.thread) || text_at(snap.thread, "status") == "waiting"
+        let open = unanswered && status == "completed" && following.is_none()
+        if open { put(mut entry, "questionOpen", .Bool(true)) }
+        let waits = open || busy(thread) || busy(snap.thread) || text_at(snap.thread, "status") == "waiting"
         match verdict(run, following, waits, target.reason, by_person || status != "completed" || was_busy, calm) {
             .Hold => return false,
             .NotYet => return true,
@@ -399,9 +466,10 @@ fn Bot.notify_state(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Va
     needs { std.sys.Host, http.Client, crypto.Crypto }
     fails { T3Unavailable, ConfigProblem, std.sys.IoError }
 {
+    if at < (float_at(entry, "retryStarter") ?? 0.0) { return false }
     let id = text_at(thread, "threadId")
     let snap = bot.t3.snapshot(bot.config, id, "")?
-    let place = bot.t3.place(bot.config, snap.thread, !question.is_empty())
+    let .Some(place) = bot.place(snap.thread, mut entry, at, false) else { return false }
     let .Some(target) = bot.destination(thread, mut entry, at, snap, place) else { return false }
     let reason = target.reason.clone()
     if reason.is_empty() {
@@ -414,7 +482,7 @@ fn Bot.notify_state(mut bot: Bot, thread: std.json.Value, mut entry: std.json.Va
     }
     let since = if entry.get_view("since") is .Some(value) { dump(value) } else { "" }
     let event = "$id|${text_at(thread, "latestRunId")}|$status|$since"
-    let text = if place.is_captain && !question.is_empty() { question_words(question) } else { bot.t3.last_text(bot.config, id)? }
+    let text = if !question.is_empty() { question.clone() } else { bot.t3.last_text(bot.config, id)? }
     bot.send(target.bot, bot.body(thread, target.bot, status, text_at(thread, "status"), text, event, false))?
 }
 

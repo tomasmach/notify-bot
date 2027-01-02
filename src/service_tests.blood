@@ -74,3 +74,9 @@ test "only a plain thread ID reaches a shell" {
     assert is_thread_id("mcp:launch:0b5e-_.%3A")
     assert !is_thread_id("") && !is_thread_id("-x") && !is_thread_id("a b") && !is_thread_id("a';b")
 }
+
+test "a machine that is off comes back, one that is not linked does not" {
+    assert is_final("t3_thread_read failed: {\"code\": \"invalid_request\", \"message\": \"This environment is not linked\"}")
+    assert is_final("thread_not_found")
+    assert !is_final("t3_thread_read failed: {\"code\": \"orchestration_error\"}")
+}

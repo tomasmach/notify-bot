@@ -25,7 +25,7 @@ fn check(config: Config) needs { std.sys.Host, http.Client } fails { T3Unavailab
         let id = text_at(thread, "threadId")
         let outcome = try {
             let snap = t3.snapshot(config, id, "")?
-            let place = t3.place(config, snap.thread, false)
+            let place = t3.place(config, snap.thread, false)?
             match t3.owner(config, snap, place, bots)? {
                 .Ok(name) => if place.captain.is_empty() { "POST to $name" } else { "a captain of $name watches it" },
                 .Err(reason) => "no POST: $reason",

@@ -228,38 +228,32 @@ pub fn T3.last_text(mut t3: T3, config: Config, thread_id: str) -> str needs { s
     if items.len() > 0 { text_at(items[0], "text") } else { "" }
 }
 
-pub struct Question { text: str, kind: str, asked_at: f64, position: Option<i64> }
+pub struct Question { text: str, kind: str, asked_at: f64, position: i64 }
 
-fn T3.waiting_question(
-    mut t3: T3, config: Config, thread_id: str, limit: u64, before: Option<std.json.Value>,
-) -> Option<Question> needs { std.sys.Host, http.Client } fails { T3Unavailable } {
-    let page = t3.read(config, thread_id, "", limit, 4000, before, [("view", string("activity"))])?
-    for item in items_at(page, "items") {
-        let kind = text_at(item, "type")
-        if (kind == "user_input_request" || kind == "approval_request") && text_at(item, "status") == "waiting" {
-            let text = text_at(item, "text")
-            let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
-            if asked is .Some(request) {
-                if request.is_object() {
-                    text = dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
-                }
-            }
-            return .Some(Question { text, kind, asked_at: parse_time(text_at(item, "updatedAt")), position: int_at(item, "position") })
-        }
-    }
-    .None
-}
-
-/// `known` is the position where the question was last seen: a captain works on and its question scrolls away.
-pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str, known: Option<i64>) -> Question
+/// Questions that wait for an answer among the last `limit` items, the oldest first.
+pub fn T3.open_questions(mut t3: T3, config: Config, thread_id: str, limit: u64) -> Vec<Question>
     needs { std.sys.Host, http.Client }
     fails { T3Unavailable }
 {
-    if t3.waiting_question(config, thread_id, 30, .None)? is .Some(found) { return found.clone() }
-    if known is .Some(at) {
-        if t3.waiting_question(config, thread_id, 1, .Some(std.json.Value.from_i64(at + 1)))? is .Some(found) { return found.clone() }
+    let found: Vec<Question> = []
+    for item in items_at(t3.read(config, thread_id, "", limit, 4000, .None, [("view", string("activity"))])?, "items") {
+        let kind = text_at(item, "type")
+        if (kind != "user_input_request" && kind != "approval_request") || text_at(item, "status") != "waiting" { continue }
+        let text = text_at(item, "text")
+        let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+        if asked is .Some(request) {
+            if request.is_object() {
+                text = dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
+            }
+        }
+        found.push(Question { text, kind, asked_at: parse_time(text_at(item, "updatedAt")), position: position(item) })
     }
-    Question { text: t3.last_text(config, thread_id)?, kind: "", asked_at: 0.0, position: .None }
+    found
+}
+
+pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str) -> Question needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    for question in t3.open_questions(config, thread_id, 30)? { return question.clone() }
+    Question { text: t3.last_text(config, thread_id)?, kind: "", asked_at: 0.0, position: -1 }
 }
 
 /// The words of the question without its choices.
@@ -376,7 +370,11 @@ fn Snapshot.page(mut snap: Snapshot, mut t3: T3, config: Config, index: u64) -> 
     .Some(items_at(snap.pages[index], "items"))
 }
 
+/// T3 writes the answer to a captain's question as a message of a person, also when a bot answered.
+fn answers_captain(item: std.json.Value) -> bool { text_at(item, "messageId").starts_with("async-answer:runtime-request:captain:") }
+
 fn is_owner(item: std.json.Value) -> bool {
+    if answers_captain(item) { return false }
     text_at(item, "createdBy") == "user" || text_at(item, "creationSource") == "mcp"
 }
 
@@ -454,7 +452,10 @@ fn T3.own_bot(mut t3: T3, config: Config, mut snap: Snapshot, bots: Vec<str>) ->
 pub struct Place { is_captain: bool, taken_over_at: f64, captain: str, environment: str }
 
 /// T3 tells only its database who is a captain, its MCP tools do not say it.
-pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool) -> Place needs { std.sys.Host, http.Client } {
+pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool) -> Place
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
     let place = Place { is_captain: false, taken_over_at: 0.0, captain: "", environment: "" }
     if !asking && !holds(thread, "delegatedFrom") && text_at(thread, "relationshipToParent") != "subagent" { return place }
     let rows = t3.look_up(config, """
@@ -487,13 +488,23 @@ pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool
         delegated = copy_at(row, "delegatedFrom")
     }
     if truthy(delegated) {
-        let found = try t3.remote_captain(config, delegated)
-        if found is .Ok(.Some(captain)) {
+        let found = t3.remote_captain(config, delegated) catch {
+            T3Unavailable { text } => {
+                if !is_final(text) { fail T3Unavailable { text: text.clone() } }
+                .None
+            }
+        }
+        if found is .Some(captain) {
             place.captain = captain.0.clone()
             place.environment = captain.1.clone()
         }
     }
     place
+}
+
+/// Whether asking T3 again cannot help: the thread is gone or its machine is not linked any more. A machine that is off comes back.
+pub fn is_final(problem: str) -> bool {
+    problem.contains("thread_not_found") || problem.contains("invalid_request") || problem.contains("capability_denied")
 }
 
 /// The id and the environment of the captain above a thread that another machine delegated here.
@@ -553,18 +564,34 @@ pub fn captain_sign(item: std.json.Value) -> Option<bool> {
     .None
 }
 
-/// T3 tells a captain about every run of a thread on its machine. On another machine only about
+/// T3 tells a captain about the runs of a thread on its machine. On another machine only about
 /// runs that the captain started and those that were running when it took the thread over.
-pub fn T3.captain_hears(mut t3: T3, config: Config, snap: Snapshot, place: Place) -> bool needs { std.sys.Host } {
+pub fn T3.captain_hears(mut t3: T3, config: Config, mut snap: Snapshot, place: Place) -> bool
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
     if !holds(snap.thread, "delegatedFrom") || snap.runs.len() == 0 { return true }
     let run = snap.runs[snap.runs.len() - 1].clone()
     if parse_time(text_at(run, "requestedAt")) <= place.taken_over_at { return true }
-    for item in items_at(snap.pages[0], "items") {
-        if text_at(item, "type") == "user_message" && text_at(item, "runId") == text_at(run, "runId") {
-            return !t3.written_by_person_or_bot(config, item, snap.environment)
+    for index in 0..5u64 {
+        let .Some(items) = snap.page(mut t3, config, index)? else { return true }
+        for item in items {
+            if text_at(item, "type") == "user_message" && text_at(item, "runId") == text_at(run, "runId") {
+                return !t3.written_by_person_or_bot(config, item, snap.environment)
+            }
         }
     }
     true
+}
+
+/// Where a person or a bot wrote to the thread last. An answer to one question does not count, others can still be open.
+pub fn T3.last_word(mut t3: T3, config: Config, snap: Snapshot) -> i64 needs { std.sys.Host } {
+    let last: i64 = -1
+    for item in items_at(snap.pages[0], "items") {
+        if text_at(item, "type") != "user_message" || answers_captain(item) { continue }
+        if t3.written_by_person_or_bot(config, item, snap.environment) { last = position(item) }
+    }
+    last
 }
 
 /// The bot that owns the thread, or why nobody does. Lines below a captain do not count, its bot owns all its threads.
