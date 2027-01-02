@@ -46,3 +46,31 @@ test "runs that ended before the service saw the thread are not reported" {
     assert resolve_anchor(json("{\"after\": 1.0}"), runs) == 3
     assert resolve_anchor(json("{\"after\": 1.0}"), []) == 0
 }
+
+test "what shows that a thread on another machine is a captain" {
+    let tool = "\"type\":\"dynamic_tool\",\"text\":\"{\\\"toolName\\\":\\\"mcp__t3-code__"
+    assert captain_sign(json("{$tool message_user\\\"}\"}".replace("__ ", "__"))) == .Some(true)
+    assert captain_sign(json("{$tool t3_thread_read\\\",\\\"input\\\":\\\"message_user\\\"}\"}".replace("__ ", "__"))) == .None
+    assert captain_sign(json("{\"itemId\":\"turn-item:captain-role:1\",\"text\":\"Became a captain\"}")) == .Some(true)
+    assert captain_sign(json("{\"itemId\":\"turn-item:captain-role:2\",\"text\":\"Stopped being a captain\"}")) == .Some(false)
+    assert captain_sign(json("{\"type\":\"assistant_message\",\"text\":\"Became a captain\"}")) == .None
+}
+
+test "the words of a question" {
+    assert question_words("[{\"id\": \"question\", \"question\": \"Nasadit?\", \"options\": [{\"label\": \"ano\"}]}]") == "Nasadit?"
+    assert question_words("not JSON") == "not JSON"
+}
+
+test "why T3 refused a command" {
+    let refused = "{\"_tag\":\"Exit\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"No.\"}}]}}"
+    assert exit_in("[{\"_tag\":\"Pong\"},$refused]") is .Some(_)
+    assert exit_in("{\"_tag\":\"Pong\"}") is .None
+    assert refusal_in(json(refused)) == "T3 refused it: No."
+    assert refusal_in(json("{\"_tag\":\"Exit\",\"exit\":{\"_tag\":\"Success\"}}")) == ""
+    assert refusal_in(json("{\"_tag\":\"Defect\",\"defect\":\"x\"}")).contains("protocol")
+}
+
+test "only a plain thread ID reaches a shell" {
+    assert is_thread_id("mcp:launch:0b5e-_.%3A")
+    assert !is_thread_id("") && !is_thread_id("-x") && !is_thread_id("a b") && !is_thread_id("a';b")
+}

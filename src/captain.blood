@@ -1,0 +1,178 @@
+namespace notify_bot
+
+const NOT_HERE: u8 = 3
+const CHANGED: str = "its protocol may have changed"
+
+enum Promotion { Done(str), NotHere, Refused(str) }
+
+/// Turns the thread into a captain on this machine, or on the one that has it when this is the hub.
+pub fn captain(config: Config, thread_id: str) -> u8
+    needs { std.sys.Host, http.Client, http.HostLookup, tls.Tls }
+{
+    if !is_thread_id(thread_id) {
+        std.sys.Stdio.eprintln("$thread_id is not a thread ID")
+        return 1
+    }
+    match promote(config, thread_id) {
+        .Done(text) => { say("$thread_id $text on ${config.machine}"); return 0 }
+        .Refused(text) => { std.sys.Stdio.eprintln("${config.machine}: $text"); return 1 }
+        .NotHere => (),
+    }
+    let missed: Vec<str> = [if config.hub.is_empty() { "no machine has the thread" } else { "the thread is not on ${config.machine}, run this on ${config.hub}" }]
+    for peer in config.peers {
+        let .Some(out) = ssh(peer, "$REMOTE captain '$thread_id'", "") else {
+            std.sys.Stdio.eprintln("$peer did not answer in time, look at the thread in T3 before you try again")
+            return 1
+        }
+        if out.status == std.sys.Exit.Code(0) {
+            say(out.stdout.trim())
+            if !out.stderr.trim().is_empty() { std.sys.Stdio.eprintln(out.stderr.trim()) }
+            return 0
+        }
+        if out.status == std.sys.Exit.Code(255) {
+            missed.push("$peer cannot be reached")
+        } else if out.status == std.sys.Exit.Code(2) {
+            missed.push("$peer has an older notify-bot")
+        } else if out.status != std.sys.Exit.Code(NOT_HERE) {
+            std.sys.Stdio.eprintln(if out.stderr.trim().is_empty() { "$peer failed without a reason" } else { out.stderr.trim() })
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln(std.text.join(missed, ", "))
+    NOT_HERE
+}
+
+pub fn is_thread_id(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != ':' && b != '%' && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+fn stored_thread(config: Config, thread_id: str) -> std.json.Value needs { std.sys.Host } fails { T3Unavailable } {
+    let row = read_database(
+        config,
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${sql_text(thread_id)} AND json_extract(payload_json, '$$.deletedAt') IS NULL",
+    ) catch { T3Unavailable { text } => fail T3Unavailable { text: "the T3 database cannot be read, a T3 update may have changed it: $text" } }
+    if row.is_empty() { return .Null }
+    std.json.Value.parse(row) catch { _ => fail T3Unavailable { text: "the T3 database has an unreadable thread" } }
+}
+
+fn promote(config: Config, thread_id: str) -> Promotion needs { std.sys.Host, http.Client, http.HostLookup, tls.Tls } {
+    if !file_exists(database_path(config)) { return .NotHere }
+    try {
+        let thread = stored_thread(config, thread_id)?
+        if thread.is_null() { return .NotHere }
+        if holds(thread, "captain") { return .Done("already is a captain") }
+        if text_at(thread, "createdBy") != "agent" { return .Refused("a person started the thread, only a bot's thread can become a captain") }
+        let settings: Option<std.json.Value> = try {
+            std.json.Value.parse(read_file("${std.path.parent(config.runtime) ?? "."}/settings.json") ?? "")?
+        }
+        if settings is .Some(known) {
+            if !holds(known, "captainsEnabled") { return .Refused("captains are off here, a person turns them on in T3 Code (Settings, Labs)") }
+        }
+        let server = origin(config)?
+        let session = issue_session(config, ["--scope", "orchestration:operate", "--ttl", "2m", "--label", "notify-bot captain"])?
+        let sent = try send_promotion(server, text_at(session, "token"), thread_id)
+        let revoked = try t3_cli(config, ["auth", "session", "revoke", text_at(session, "sessionId")])
+        if revoked is .Err(_) { std.sys.Stdio.eprintln("the permission was not revoked, it expires in 2 minutes") }
+        if holds(stored_thread(config, thread_id)?, "captain") { return .Done("is a captain now") }
+        if sent is .Err(problem) { return .Refused(problem.text.clone()) }
+        .Refused("T3 accepted the command, but the thread is not a captain, $CHANGED")
+    } catch { T3Unavailable { text } => .Refused(text.clone()) }
+}
+
+fn send_promotion(server: str, token: str, thread_id: str)
+    needs { std.sys.Host, http.Client, http.HostLookup, tls.Tls }
+    fails { T3Unavailable }
+{
+    let deadline = std.sys.Clock.now() + 20000000000
+    let lost = "the connection to T3 failed, $CHANGED"
+    let address = std.url.begin(1, 0)
+    address.lit("ws${server[4..server.len()]}/ws?orchestrationProtocol=2&wsTicket=")
+    address.val(websocket_ticket(server, token)?)
+    let socket = address.finish() catch { std.Malformed { .. } => fail T3Unavailable { text: lost } }
+    let connection = http.WsConn.connect(socket, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true }) catch {
+        _ => fail T3Unavailable { text: lost }
+    }
+    let answer = try {
+        connection.send_text(dump(promotion_request(thread_id)), deadline)?
+        wait_for_exit(mut connection, deadline)?
+    }
+    connection.close(http.WsClose.normal(), 1000)
+    match answer {
+        .Ok(.Some(reply)) => {
+            let refusal = refusal_in(reply)
+            if !refusal.is_empty() { fail T3Unavailable { text: refusal } }
+        }
+        _ => fail T3Unavailable {
+            text: if std.sys.Clock.now() < deadline { lost } else { "T3 did not answer in 20 seconds, look at the thread before you try again" }
+        },
+    }
+}
+
+fn websocket_ticket(server: str, token: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let reply = try {
+        let request = http.ClientRequest.post("$server/api/auth/websocket-ticket/rpc")
+            .with_header("authorization", "Bearer $token")?
+            .with_timeout(http.ClientTimeout { connect_ms: 10000, headers_ms: 10000, total_ms: 20000, idle_ms: 10000 })
+        http.Client.execute(request)?
+    } catch { _ => fail T3Unavailable { text: "T3 cannot be reached" } }
+    if !reply.is_ok() { fail T3Unavailable { text: "T3 refused the access (HTTP ${reply.status}), $CHANGED" } }
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(reply.body)) catch { _ => std.json.Value.Null }
+    let ticket = text_at(body, "ticket")
+    if ticket.is_empty() { fail T3Unavailable { text: "T3 gave no access, $CHANGED" } }
+    ticket
+}
+
+fn promotion_request(thread_id: str) -> std.json.Value needs { std.sys.Random } {
+    let payload = std.json.object().finish()
+    put(mut payload, "type", string("thread.captain.set"))
+    put(mut payload, "commandId", string("notify-bot:captain:${std.enc.hex_str(std.sys.Random.bytes(16) ?? Vec.filled(16, 0u8))}"))
+    put(mut payload, "threadId", string(thread_id))
+    put(mut payload, "captain", .Bool(true))
+    let request = std.json.object().finish()
+    put(mut request, "_tag", string("Request"))
+    put(mut request, "id", string("1"))
+    put(mut request, "tag", string("orchestration.dispatchCommand"))
+    put(mut request, "payload", move payload)
+    put(mut request, "headers", list([]))
+    request
+}
+
+fn wait_for_exit(mut connection: http.WsConn, deadline: u64) -> Option<std.json.Value>
+    needs { std.sys.Host, tls.Tls }
+    fails { http.WsConnError }
+{
+    while std.sys.Clock.now() < deadline {
+        let .Some(event) = connection.next_event(deadline)? else { return .None }
+        if event is .Message(.Text(text)) {
+            if exit_in(text) is .Some(found) { return .Some(found.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn exit_in(text: str) -> Option<std.json.Value> {
+    let message = std.json.Value.parse(text) catch { _ => return .None }
+    let holder = std.json.object().finish()
+    put(mut holder, "messages", if message is .List(_) { message } else { list([message]) })
+    for one in items_at(holder, "messages") {
+        let tag = text_at(one, "_tag")
+        if tag == "Exit" || tag == "Defect" { return .Some(one.clone()) }
+    }
+    .None
+}
+
+/// Why T3 refused the command, empty when it did not.
+pub fn refusal_in(reply: std.json.Value) -> str {
+    let exit = copy_at(reply, "exit")
+    if text_at(exit, "_tag") == "Success" { return "" }
+    for cause in items_at(exit, "cause") {
+        let said = text_at(copy_at(cause, "error"), "message")
+        if !said.is_empty() { return "T3 refused it: $said" }
+    }
+    "T3 refused it, $CHANGED: ${first_chars(dump(reply), 300)}"
+}

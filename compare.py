@@ -2,10 +2,11 @@
 
 Reads only: both get their own state, invented keys and a fake webhook, so no bot hears anything.
 Everything of the last year is judged again and every running thread counts as stuck.
+Only the Blood version knows captains, so they, their threads and threads from other machines are listed apart.
 
 Usage: python3 compare.py [--titles]
 """
-import json, os, platform, re, signal, subprocess, sys, tempfile, threading, time
+import contextlib, json, os, platform, re, signal, sqlite3, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +26,20 @@ def private(path, text):
 def t3_settings():
     with open(REAL_ENV) as handle:
         return "".join(line for line in handle if line.startswith(("T3_BIN=", "T3_HOME=")))
+
+
+def around_captains():
+    home = next((line.split("=", 1)[1].strip() for line in t3_settings().splitlines() if line.startswith("T3_HOME=")), "~/.t3")
+    path = os.path.join(os.path.expanduser(home), "userdata/statev2.sqlite")
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        rows = database.execute("""
+            WITH RECURSIVE known(id) AS (
+                SELECT thread_id FROM orchestration_v2_projection_threads
+                WHERE json_extract(payload_json, '$.captain') IS NOT NULL OR json_extract(payload_json, '$.delegatedFrom') IS NOT NULL
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_threads JOIN known ON json_extract(payload_json, '$.lineage.parentThreadId') = id
+            ) SELECT id FROM known""")
+        return {row[0] for row in rows}
 
 
 class Side:
@@ -92,7 +107,14 @@ def main():
     while not all(side.finished() for side in sides) and time.time() < deadline:
         time.sleep(0.5)
     time.sleep(1)
-    python, blood = (side.result() for side in sides)
+    results = [side.result() for side in sides]
+    apart = around_captains()
+    reports = [{key for key in result["reports"] if key.split()[0] in apart} for result in results]
+    for result in results:
+        result["not sent"] = [line for line in result["not sent"] if not apart & set(line.split())]
+        for part in ("reports", "state"):
+            result[part] = {key: value for key, value in result[part].items() if key.split()[0] not in apart}
+    python, blood = results
     print(f"threads {len(python['state'])}, reports {len(python['reports'])}, decided not to send {len(python['not sent'])}")
     same = bool(python["state"])
     for part in python:
@@ -108,6 +130,8 @@ def main():
         else:
             print("  python only:", *[line for line in python[part] if line not in blood[part]], sep="\n    ")
             print("  blood only:", *[line for line in blood[part] if line not in python[part]], sep="\n    ")
+    print("around captains, only python reports:", *sorted(reports[0] - reports[1]), sep="\n    ")
+    print("around captains, only blood reports:", *sorted(reports[1] - reports[0]), sep="\n    ")
     if "--titles" in sys.argv:
         for body in python["reports"].values():
             print(f"  {body['status']:8} {body['spustil']:20} {body['title'][:60]}")

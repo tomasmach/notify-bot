@@ -1,8 +1,8 @@
 """Dry run of notify-bot.py: three fake machines, fake T3 servers, fake webhooks and fake ssh. Touches nothing real.
 
-Usage: python3 test_notify_bot.py [blood | python]   (about a minute, six independent parts at once)
+Usage: python3 test_notify_bot.py [blood | python]   (about a minute, independent parts at once)
 """
-import hashlib, hmac, json, os, platform, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, hashlib, hmac, json, os, platform, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -52,6 +52,9 @@ class Webhook(Quiet):
 
 class T3Handler(Quiet):
     def do_POST(self):
+        if self.path == "/api/auth/websocket-ticket/rpc":
+            allowed = self.server.machine.mode != "no access" and self.headers["authorization"] == "Bearer operate"
+            return self.answer(200, {"ticket": "one+time/ticket"}) if allowed else self.answer(404, {})
         call = json.loads(self.rfile.read(int(self.headers["content-length"])))["params"]
         with self.server.guard:
             self.server.machine.calls.append(call["name"])
@@ -60,21 +63,44 @@ class T3Handler(Quiet):
             return self.answer(200, {"result": {"isError": True, "content": "thread_not_found"}})
         self.answer(200, {"result": {"structuredContent": result}})
 
+    def do_GET(self):
+        machine = self.server.machine
+        assert self.path == "/ws?orchestrationProtocol=2&wsTicket=one%2Btime%2Fticket", self.path
+        accept = base64.b64encode(hashlib.sha1((self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + accept + b"\r\n\r\n")
+        size = self.rfile.read(2)[1] & 127
+        size = int.from_bytes(self.rfile.read(2), "big") if size == 126 else size
+        mask = self.rfile.read(4)
+        request = json.loads(bytes(byte ^ mask[at % 4] for at, byte in enumerate(self.rfile.read(size))))
+        machine.commands.append(request["payload"])
+        exit = {"_tag": "Success", "value": {"sequence": 1}}
+        if machine.mode == "refuses":
+            exit = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"message": "A subagent cannot be a captain."}}]}
+        elif machine.mode == "works":
+            with self.server.guard:
+                machine.make_captain(request["payload"]["threadId"])
+        reply = json.dumps({"new": "protocol"} if machine.mode == "changed" else [{"_tag": "Exit", "requestId": request["id"], "exit": exit}]).encode()
+        self.wfile.write(bytes([0x81, 126]) + len(reply).to_bytes(2, "big") + reply)
+        self.close_connection = True
+
 
 class Machine:
     def __init__(self, name):
         self.name, self.threads, self.process, self.calls = name, {}, None, []
+        self.mode, self.commands = "works", []
         self.home = os.path.join(ROOT, "hosts", name)
         for path in (".local/bin", ".config/notify-bot", ".t3/userdata", ".local/state/notify-bot"):
             os.makedirs(os.path.join(self.home, path))
         self.database = os.path.join(self.home, ".t3/userdata/statev2.sqlite")
         with sqlite3.connect(self.database) as database:
             database.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)")
+            database.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT)")
         self.script = os.path.join(self.home, ".local/bin/notify-bot.py")
         self.install(TESTED)
         t3 = os.path.join(self.home, ".local/bin/t3")
         with open(t3, "w") as handle:
-            handle.write('#!/bin/sh\necho \'{"token":"t","sessionId":"s","expiresAt":"2099-01-01T00:00:00Z"}\'\n')
+            handle.write('#!/bin/sh\necho "$@" >>"$HOME/t3-calls"\ncase "$*" in *operate*) name=operate;; *) name=read;; esac\n'
+                         'echo "{\\"token\\":\\"$name\\",\\"sessionId\\":\\"$name\\",\\"expiresAt\\":\\"2099-01-01T00:00:00Z\\"}"\n')
         os.chmod(t3, 0o755)
         env = {
             "NOTIFY_MACHINE": name, "NOTIFY_POLL_SECONDS": "0.3", "NOTIFY_QUIET_SECONDS": "2", "NOTIFY_WATCH_SECONDS": "0.5",
@@ -84,8 +110,13 @@ class Machine:
             env.update(NOTIFY_PEERS=" ".join(SPOKES), NOTIFY_ALERT_BOT="Alarm Bot", NOTIFY_VAULT=os.path.join(ROOT, "vault"))
         else:
             env["NOTIFY_HUB"] = HUB
-        self.write(".config/notify-bot/env", "".join(f"{key}={value}\n" for key, value in env.items()))
+        self.configure(env)
+        self.write(".t3/userdata/settings.json", '{"captainsEnabled": true}')
         self.start_t3()
+
+    def configure(self, env):
+        self.settings = env
+        self.write(".config/notify-bot/env", "".join(f"{key}={value}\n" for key, value in env.items()))
 
     def install(self, version):
         for path, name in VERSIONS[version].items():
@@ -129,22 +160,27 @@ class Machine:
         self.process.wait(30)
 
     def command(self, *arguments):
-        done = subprocess.run(["/usr/bin/python3", "-I", self.script, *arguments], env=self.env(), capture_output=True, text=True, timeout=30)
+        done = self.attempt(*arguments)
         assert done.returncode == 0, done.stderr
         return done.stdout
+
+    def attempt(self, *arguments):
+        return subprocess.run(["/usr/bin/python3", "-I", self.script, *arguments], env=self.env(), capture_output=True, text=True, timeout=30)
 
     def t3_thread_list(self, arguments):
         return {"threads": [self.public(thread) for thread in list(self.threads.values()) if thread["runs"] and not thread.get("settled")]}
 
     def public(self, thread):
         runs = thread["runs"]
-        state = {key: value for key, value in thread.items() if key not in ("runs", "items")}
+        state = {key: value for key, value in thread.items() if key not in ("runs", "items", "captain", "takenOver")}
         status = runs[-1]["status"]
         if state["pendingBackgroundTasks"] and status == "completed":
             status = "waiting"
         return {**state, "status": status, "latestRunId": runs[-1]["runId"], "itemCount": len(thread["items"])}
 
     def t3_thread_read(self, arguments):
+        if arguments.get("environmentId") not in (None, self.name):
+            return machines[arguments["environmentId"]].t3_thread_read({**arguments, "environmentId": None})
         thread = self.threads.get(arguments["threadId"])
         if thread is None:
             return None
@@ -182,14 +218,58 @@ class Machine:
         now = time.time()
         self.threads[name] = {
             "threadId": name, "projectId": "p", "title": name, "createdBy": by, "creationSource": "mcp" if by == "agent" else "web",
-            "createdAt": iso(now), "parentThreadId": parent, "pendingBackgroundTasks": [], "runs": [], "items": [],
+            "createdAt": iso(now), "parentThreadId": parent, "relationshipToParent": parent and "subagent",
+            "pendingBackgroundTasks": [], "runs": [], "items": [],
         }
+        self.store(name)
         first = f"Spustil: {author}\nudělej" if author else "udělej"
         return self.run(name, first, by=by, sender="launch")
 
+    def store(self, name):
+        thread = self.threads[name]
+        payload = {key: thread.get(key) for key in ("createdBy", "captain", "takenOver", "delegatedFrom")}
+        payload["lineage"] = {key: thread[key] for key in ("parentThreadId", "relationshipToParent")}
+        with sqlite3.connect(self.database) as database:
+            database.execute("INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?, ?)", (name, json.dumps(payload)))
+
+    def make_captain(self, name):
+        self.threads[name]["captain"] = {"promotedAt": iso(time.time())}
+        self.add(name, "system_notice", "Became a captain", itemId="turn-item:captain-role:1")
+        self.store(name)
+
+    def captain(self, name, **fields):
+        self.thread(name, **fields)
+        self.make_captain(name)
+        return name
+
+    def take_over(self, name, captain, machine=None):
+        """A captain on `machine`, or on this one, runs the thread from now on."""
+        if machine:
+            self.threads[name]["delegatedFrom"] = {"environmentId": machine.name, "threadId": captain, "title": captain, "claimId": "claim"}
+        else:
+            self.threads[name].update(parentThreadId=captain, relationshipToParent="subagent")
+        self.threads[name]["takenOver"] = {"at": iso(time.time())}
+        self.store(name)
+
+    def says(self, name, text):
+        self.add(name, "dynamic_tool", json.dumps({"toolName": "mcp__t3-code__message_user", "input": {"message": text}}, separators=(",", ":")))
+
+    def asks(self, name, text, kind="user_input_request"):
+        self.threads[name]["pendingRequestCount"] = 1
+        self.add(name, kind, json.dumps([{"id": "question", "question": text}]), status="waiting")
+
+    def answered(self, name):
+        self.threads[name]["pendingRequestCount"] = 0
+        for item in self.threads[name]["items"]:
+            if item.get("status") == "waiting":
+                item["status"] = "completed"
+
+    def waits_for(self, name, *children):
+        self.threads[name]["pendingBackgroundTasks"] = [{"kind": "subagent", "childThreadId": child} for child in children]
+
     def run(self, name, text=None, by="agent", status="running", sender="bot"):
         thread, now = self.threads[name], time.time()
-        run = {"runId": f"{name}:{len(thread['runs']) + 1}", "ordinal": len(thread["runs"]) + 1, "status": status,
+        run = {"runId": f"{name}:{len(thread['runs']) + 1}", "ordinal": len(thread["runs"]) + 1, "status": status, "requestedAt": iso(now),
                "startedAt": None if status == "queued" else iso(now), "completedAt": None}
         if text:
             self.write_message(name, text, by, sender, run["runId"])
@@ -574,7 +654,207 @@ def swap(hub, one, two):
     passed("a second service refuses to start, whichever version runs")
 
 
+def captain_command(hub, one, two):
+    hub.thread("on-the-hub")
+    two.thread("on-a-spoke")
+    hub.thread("by-a-person", by="user", author=None)
+    one.thread("refused")
+    assert "on-the-hub is a captain now on hub" in hub.command("captain", "on-the-hub")
+    assert "on-a-spoke is a captain now on spoke2" in hub.command("captain", "on-a-spoke")
+    assert "already is a captain" in hub.command("captain", "on-the-hub") and "already is a captain" in hub.command("captain", "on-a-spoke")
+    assert [(command["type"], command["threadId"], command["captain"]) for command in hub.commands + two.commands] == [
+        ("thread.captain.set", "on-the-hub", True), ("thread.captain.set", "on-a-spoke", True)]
+    passed("captain: works from the hub for a thread on any machine, a finished captain is not an error")
+
+    def refusal(machine, *arguments):
+        done = machine.attempt("captain", *arguments)
+        assert done.returncode not in (0, 2) and not done.stdout, done
+        return done.stderr
+
+    assert "a person started the thread" in refusal(hub, "by-a-person")
+    for mode, reason in (("refuses", "A subagent cannot be a captain."), ("no access", "HTTP 404"), ("changed", "protocol"), ("lies", "protocol")):
+        one.mode = mode
+        text = refusal(hub, "refused")
+        assert text.startswith("spoke1: ") and reason in text and "operate" not in text and "ticket" not in text, text
+    one.mode = "works"
+    one.write(".t3/userdata/settings.json", '{"captainsEnabled": false}')
+    assert "captains are off" in refusal(hub, "refused")
+    assert not one.threads["refused"].get("captain")
+    assert "no machine has the thread" in refusal(hub, "unknown") and "run this on hub" in refusal(one, "on-a-spoke")
+    assert "is not a thread ID" in refusal(hub, "x'; touch y")
+    switch("spoke2", False)
+    assert "spoke2 cannot be reached" in refusal(hub, "on-a-spoke")
+    switch("spoke2", True)
+    for machine, count in ((hub, 1), (one, 4), (two, 1)):
+        with open(os.path.join(machine.home, "t3-calls")) as handle:
+            calls = [line.split() for line in handle if "operate" in line]
+        assert [call[2] for call in calls] == ["issue", "revoke"] * count and all("2m" in call for call in calls[::2]), calls
+    passed("captain: clear refusals with a non-zero exit code, the permission is revoked every time")
+
+
+def captain_reports(hub, one, two):
+    old, new = "Garden PM", "Žížala Cofounder"
+    hub.captain("captain")
+    hub.thread("taken", author=new)
+    hub.thread("delegated", author=None, parent="captain")
+    time.sleep(1)
+    hub.take_over("taken", "captain")
+    hub.waits_for("captain", "taken", "delegated")
+    hub.says("captain", "Oba běží.")
+    hub.end("captain", text="průběžně")
+    hub.run("captain", "jak to jde?")
+    hub.says("captain", "Dobře.")
+    hub.end("captain", text="pořád průběžně")
+    time.sleep(3)
+    hub.end("taken")
+    hub.waits_for("captain", "delegated")
+    hub.run("captain")
+    hub.says("captain", "První je hotový.")
+    hub.end("captain", text="zbývá jeden")
+    time.sleep(3)
+    assert not any(told(name) for name in ("captain", "taken", "delegated")), received
+    hub.end("delegated")
+    hub.waits_for("captain")
+    time.sleep(1)
+    hub.run("captain")
+    hub.says("captain", "Vše hotovo.")
+    hub.end("captain", text="konec")
+    wait(lambda: told("captain"), "end of all work")
+    time.sleep(3)
+    assert told("captain") == [old] and [(d["status"], d["lastMessage"]) for d in got("captain")] == [("done", "konec")]
+    assert not told("taken") and not told("delegated")
+    passed("captain: its messages and runs wake nobody while its threads work, one done after all of it, its threads are silent")
+
+    hub.thread("worker", author=None, parent="captain")
+    hub.run("captain", "ještě tohle")
+    hub.waits_for("captain", "worker")
+    hub.asks("captain", "Můžu nasadit?")
+    wait(lambda: got("captain", "waiting"), "question while a thread works")
+    for number in range(60):
+        hub.add("captain", "reasoning", f"krok {number}")
+        time.sleep(0.02)
+    hub.end("captain", text="čekám")
+    hub.end("worker")
+    hub.waits_for("captain")
+    hub.run("captain")
+    hub.end("captain", text="čekám na odpověď")
+    time.sleep(4)
+    assert [(d["status"], d["lastMessage"]) for d in got("captain")] == [("done", "konec"), ("waiting", "Můžu nasadit?")], got("captain")
+    hub.calls.clear()
+    time.sleep(1.5)
+    assert set(hub.calls) == {"t3_thread_list"}, hub.calls
+    hub.answered("captain")
+    hub.run("captain", "ano")
+    hub.end("captain", text="nasazeno")
+    wait(lambda: len(got("captain", "done")) == 2, "end after the answer")
+    time.sleep(1)
+    assert len(got("captain")) == 3 and got("captain")[-1]["lastMessage"] == "nasazeno"
+    hub.end(hub.run("captain", "a dál"), "failed", text=None)
+    wait(lambda: got("captain", "error"), "failed captain")
+    passed("captain: question at once and once, no done while it is open, then one done; its own failure is reported")
+
+    hub.threads["captain"]["settled"] = True
+    time.sleep(4)
+    hub.run("captain", "nová práce")
+    hub.asks("captain", "Jak dál?")
+    hub.threads["captain"]["settled"] = False
+    wait(lambda: len(got("captain", "waiting")) == 2, "question of a captain that was settled")
+    passed("captain: a settled one comes back with a question and the question is reported")
+
+    hub.captain("captain of a person", author=None, by="user")
+    hub.thread("taken by a person", author=new)
+    hub.take_over("taken by a person", "captain of a person")
+    hub.asks("captain of a person", "Co teď?")
+    hub.asks("taken by a person", "Smím?", kind="approval_request")
+    time.sleep(1)
+    for name in ("captain of a person", "taken by a person"):
+        hub.answered(name)
+        hub.end(name)
+    time.sleep(3)
+    assert not told("captain of a person") and not told("taken by a person")
+    passed("captain of a person: neither it nor its threads tell any bot")
+
+
+def captains_elsewhere(hub, one, two):
+    old, new = "Garden PM", "Žížala Cofounder"
+    hub.captain("captain")
+    hub.thread("parent")
+    one.thread("taken", author=new)
+    one.thread("delegated", author=new)
+    one.thread("delegated by a thread", author=new)
+    one.threads["delegated"]["delegatedFrom"] = {"environmentId": "hub", "threadId": "captain", "title": "captain"}
+    one.threads["delegated by a thread"]["delegatedFrom"] = {"environmentId": "hub", "threadId": "parent", "title": "parent"}
+    one.store("delegated")
+    one.store("delegated by a thread")
+    for number in range(150):
+        hub.add("captain", "reasoning", f"krok {number}")
+    time.sleep(1)
+    one.take_over("taken", "captain", hub)
+    one.asks("taken", "A, nebo B?")
+    time.sleep(1.5)
+    one.answered("taken")
+    for name in ("taken", "delegated", "delegated by a thread"):
+        one.end(name)
+    wait(lambda: told("delegated by a thread") == [new], "thread without a captain")
+    time.sleep(3)
+    assert not told("taken") and not told("delegated"), received
+    one.run("taken", "Spustil: Žížala Cofounder\noprav ještě tohle")
+    one.end("taken", text="opraveno")
+    wait(lambda: told("taken") == [old], "a run its captain does not hear about")
+    one.run("taken", "od kapitána", sender="linked")
+    one.end("taken")
+    time.sleep(3)
+    assert told("taken") == [old]
+    passed("captain on another machine: its threads are silent, only what T3 does not tell it goes to its bot")
+
+    two.stop()
+    two.configure({**two.settings, "NOTIFY_STUCK_MINUTES": "0.1"})
+    two.start()
+    for name in ("captain 2", "captain 3"):
+        two.captain(name)
+    for name, captain in (("busy", "captain 2"), ("asks", "captain 3"), ("approval", "captain 2")):
+        two.thread(name, author=new)
+        two.take_over(name, captain)
+    two.thread("nested", author=None, parent="busy")
+    two.waits_for("captain 2", "busy", "approval")
+    two.waits_for("captain 3", "asks")
+    two.end("captain 2")
+    two.end("captain 3")
+    two.asks("asks", "Kterou barvu?")
+    two.asks("approval", "rm -rf build", kind="approval_request")
+    wait(lambda: told("approval") == [old], "approval, T3 does not tell a captain")
+    time.sleep(2)
+    assert not told("asks") and not told("busy"), received
+    wait(lambda: told("asks") and told("busy") and told("nested"), "a stuck thread and a question nobody answers")
+    two.calls.clear()
+    time.sleep(4)
+    assert set(two.calls) == {"t3_thread_list"}, two.calls
+    for name, status in (("asks", "waiting"), ("busy", "stuck"), ("nested", "stuck"), ("approval", "waiting")):
+        assert [(told(name), d["status"]) for d in got(name)] == [([old], status)], (name, got(name))
+    assert not told("captain 2") and not told("captain 3")
+    passed("stuck thread, approval and a question left without an answer go to the bot of the captain, a waiting captain is not stuck")
+
+    before = len(received)
+    for version in ("python", "blood"):
+        one.stop()
+        if version == "python":
+            one.thread("old", author=new)
+            one.take_over("old", "captain", hub)
+            one.says("old", "stará zpráva")
+        one.install(version)
+        one.start()
+        time.sleep(2)
+        if version == "python":
+            one.end("old")
+            wait(lambda: told("old") == [new], "the older version reports it")
+    time.sleep(3)
+    assert len(received) == before + 1, received[before:]
+    passed("after an update from the older version nothing old is sent")
+
+
 PARTS = [threads_and_keys, restart_and_mach, handovers, outages, watchers, swap]
+if TESTED == "blood":
+    PARTS += [captain_command, captain_reports, captains_elsewhere]
 
 
 def main(part):

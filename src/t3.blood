@@ -19,14 +19,14 @@ pub struct T3 {
     session_id: str
     expires_at: f64
     claims_seen: Map<str, Seen>
-    senders_unreadable: bool
+    complaints: Vec<str>
 }
 
 pub fn T3.new() -> T3 {
-    T3 { token: "", session_id: "", expires_at: 0.0, claims_seen: Map.new(), senders_unreadable: false }
+    T3 { token: "", session_id: "", expires_at: 0.0, claims_seen: Map.new(), complaints: [] }
 }
 
-fn t3_cli(config: Config, args: Vec<str>) -> str needs { std.sys.Host } fails { T3Unavailable } {
+pub fn t3_cli(config: Config, args: Vec<str>) -> str needs { std.sys.Host } fails { T3Unavailable } {
     let command = std.sys.command(config.t3_bin)
     command.args = args.clone()
     if !config.t3_home.is_empty() {
@@ -44,14 +44,19 @@ fn t3_cli(config: Config, args: Vec<str>) -> str needs { std.sys.Host } fails { 
     out.stdout.clone()
 }
 
-fn T3.issue_token(mut t3: T3, config: Config) needs { std.sys.Host } fails { T3Unavailable } {
-    let output = t3_cli(config, [
-        "auth", "session", "issue", "--subject", "mcp-client", "--scope", "orchestration:read",
-        "--ttl", "24h", "--label", "notify-bot ${config.machine}", "--json",
-    ])?
-    let issued = std.json.Value.parse(output) catch {
+pub fn issue_session(config: Config, options: Vec<str>) -> std.json.Value needs { std.sys.Host } fails { T3Unavailable } {
+    let args: Vec<str> = ["auth", "session", "issue"]
+    for option in options { args.push(option.clone()) }
+    args.push("--json")
+    std.json.Value.parse(t3_cli(config, args)?) catch {
         _ => fail T3Unavailable { text: "t3 auth session issue did not print JSON" }
     }
+}
+
+fn T3.issue_token(mut t3: T3, config: Config) needs { std.sys.Host } fails { T3Unavailable } {
+    let issued = issue_session(config, [
+        "--subject", "mcp-client", "--scope", "orchestration:read", "--ttl", "24h", "--label", "notify-bot ${config.machine}",
+    ])?
     let previous = t3.session_id.clone()
     t3.token = text_at(issued, "token")
     t3.session_id = text_at(issued, "sessionId")
@@ -223,8 +228,12 @@ pub fn T3.last_text(mut t3: T3, config: Config, thread_id: str) -> str needs { s
     if items.len() > 0 { text_at(items[0], "text") } else { "" }
 }
 
-pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
-    let page = t3.read(config, thread_id, "", 30, 4000, .None, [("view", string("activity"))])?
+pub struct Question { text: str, kind: str, asked_at: f64, position: Option<i64> }
+
+fn T3.waiting_question(
+    mut t3: T3, config: Config, thread_id: str, limit: u64, before: Option<std.json.Value>,
+) -> Option<Question> needs { std.sys.Host, http.Client } fails { T3Unavailable } {
+    let page = t3.read(config, thread_id, "", limit, 4000, before, [("view", string("activity"))])?
     for item in items_at(page, "items") {
         let kind = text_at(item, "type")
         if (kind == "user_input_request" || kind == "approval_request") && text_at(item, "status") == "waiting" {
@@ -232,13 +241,35 @@ pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str) -> str ne
             let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
             if asked is .Some(request) {
                 if request.is_object() {
-                    return dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
+                    text = dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
                 }
             }
-            return text
+            return .Some(Question { text, kind, asked_at: parse_time(text_at(item, "updatedAt")), position: int_at(item, "position") })
         }
     }
-    t3.last_text(config, thread_id)?
+    .None
+}
+
+/// `known` is the position where the question was last seen: a captain works on and its question scrolls away.
+pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str, known: Option<i64>) -> Question
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    if t3.waiting_question(config, thread_id, 30, .None)? is .Some(found) { return found.clone() }
+    if known is .Some(at) {
+        if t3.waiting_question(config, thread_id, 1, .Some(std.json.Value.from_i64(at + 1)))? is .Some(found) { return found.clone() }
+    }
+    Question { text: t3.last_text(config, thread_id)?, kind: "", asked_at: 0.0, position: .None }
+}
+
+/// The words of the question without its choices.
+pub fn question_words(text: str) -> str {
+    let asked = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+    let holder = std.json.object().finish()
+    put(mut holder, "questions", move asked)
+    let words = [text_at(one, "question") for one in items_at(holder, "questions")]
+    let joined = std.text.join(words, " ").trim()
+    if joined.is_empty() { text.clone() } else { joined }
 }
 
 pub fn T3.run_text(mut t3: T3, config: Config, thread_id: str, run_id: str) -> str needs { std.sys.Host, http.Client } fails { T3Unavailable } {
@@ -258,28 +289,41 @@ pub fn T3.run_text(mut t3: T3, config: Config, thread_id: str, run_id: str) -> s
     ""
 }
 
+pub fn sql_text(text: str) -> str { "CAST(x'${std.enc.hex_str(std.bytes.of_str(text))}' AS TEXT)" }
+
+pub fn database_path(config: Config) -> str { "${std.path.parent(config.runtime) ?? "."}/statev2.sqlite" }
+
+pub fn read_database(config: Config, query: str) -> str needs { std.sys.Host } fails { T3Unavailable } {
+    let command = std.sys.command("sqlite3")
+    command.args = ["-batch", "-readonly", "-init", "/dev/null", "-cmd", ".timeout 5000", database_path(config), query.clone()]
+    command.timeout_ns = 10000000000
+    let out = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, path } => fail T3Unavailable { text: "$path $kind" }
+    }
+    if out.status != std.sys.Exit.Code(0) { fail T3Unavailable { text: first_chars(out.stderr.trim(), 200) } }
+    out.stdout.trim()
+}
+
+/// `read_database`, or nothing and one line in the log when a T3 update made the database unreadable.
+fn T3.look_up(mut t3: T3, config: Config, query: str, complaint: str) -> str needs { std.sys.Host } {
+    read_database(config, query) catch {
+        T3Unavailable { text } => {
+            if !t3.complaints.contains(complaint) {
+                log("$complaint: $text")
+                t3.complaints.push(complaint.clone())
+            }
+            ""
+        }
+    }
+}
+
 /// T3 does not return linkedSender from t3_thread_read, only its database tells a bot from a thread on another machine.
 fn T3.from_linked_thread(mut t3: T3, config: Config, message_id: str) -> bool needs { std.sys.Host } {
-    let database = "${std.path.parent(config.runtime) ?? "."}/statev2.sqlite"
-    let command = std.sys.command("sqlite3")
-    let id = std.enc.hex_str(std.bytes.of_str(message_id))
-    command.args = [
-        "-batch", "-readonly", "-init", "/dev/null", "-cmd", ".timeout 5000", database,
-        "SELECT json_extract(payload_json, '$$.linkedSender') IS NOT NULL FROM orchestration_v2_projection_messages WHERE message_id = CAST(x'$id' AS TEXT)",
-    ]
-    command.timeout_ns = 10000000000
-    let problem = ""
-    let answer = try {
-        let out = std.sys.Process.run_status(command)?
-        if out.status != std.sys.Exit.Code(0) { problem = first_chars(out.stderr.trim(), 200) }
-        out.stdout.trim()
-    } catch { std.sys.IoError { kind, path } => { problem = "$path $kind"; "" } }
-    if !problem.is_empty() {
-        if !t3.senders_unreadable { log("cannot tell bots from threads on other machines, treating both as bots: $problem") }
-        t3.senders_unreadable = true
-        return false
-    }
-    answer == "1"
+    t3.look_up(
+        config,
+        "SELECT json_extract(payload_json, '$$.linkedSender') IS NOT NULL FROM orchestration_v2_projection_messages WHERE message_id = ${sql_text(message_id)}",
+        "cannot tell bots from threads on other machines, treating both as bots",
+    ) == "1"
 }
 
 fn T3.written_by_person_or_bot(mut t3: T3, config: Config, item: std.json.Value, environment: str) -> bool needs { std.sys.Host } {
@@ -406,12 +450,137 @@ fn T3.own_bot(mut t3: T3, config: Config, mut snap: Snapshot, bots: Vec<str>) ->
     (.None, names)
 }
 
-/// The bot that owns the thread, or why nobody does.
-pub fn T3.owner(mut t3: T3, config: Config, mut start: Snapshot, bots: Vec<str>) -> Result<str, str>
+/// Where the thread stands among captains. `captain` is the id of the one that runs it, empty when there is none.
+pub struct Place { is_captain: bool, taken_over_at: f64, captain: str, environment: str }
+
+/// T3 tells only its database who is a captain, its MCP tools do not say it.
+pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool) -> Place needs { std.sys.Host, http.Client } {
+    let place = Place { is_captain: false, taken_over_at: 0.0, captain: "", environment: "" }
+    if !asking && !holds(thread, "delegatedFrom") && text_at(thread, "relationshipToParent") != "subagent" { return place }
+    let rows = t3.look_up(config, """
+        WITH RECURSIVE up(step, id, payload) AS (
+            SELECT 0, thread_id, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${sql_text(text_at(thread, "threadId"))}
+            UNION ALL
+            SELECT step + 1, thread_id, payload_json FROM up JOIN orchestration_v2_projection_threads
+                ON thread_id = json_extract(payload, '$$.lineage.parentThreadId')
+            WHERE step < $MAX_LINEAGE AND json_extract(payload, '$$.lineage.relationshipToParent') = 'subagent'
+                AND json_extract(payload, '$$.delegatedFrom') IS NULL
+        )
+        SELECT json_object(
+            'id', id, 'takenOverAt', json_extract(payload, '$$.takenOver.at'), 'delegatedFrom', json_extract(payload, '$$.delegatedFrom'),
+            'captain', json_extract(payload, '$$.captain') IS NOT NULL AND json_extract(payload, '$$.archivedAt') IS NULL
+                AND json_extract(payload, '$$.deletedAt') IS NULL AND json_extract(payload, '$$.handoff.state') IS NOT 'departed'
+        ) FROM up ORDER BY step
+        """, "cannot tell which threads have a captain, treating all as if they had none")
+    let delegated: std.json.Value = .Null
+    let first = true
+    for line in rows.lines() {
+        let row = std.json.Value.parse(line) catch { _ => std.json.Value.Null }
+        if first {
+            place.is_captain = holds(row, "captain")
+            place.taken_over_at = parse_time(text_at(row, "takenOverAt"))
+        } else if holds(row, "captain") {
+            place.captain = text_at(row, "id")
+            return place
+        }
+        first = false
+        delegated = copy_at(row, "delegatedFrom")
+    }
+    if truthy(delegated) {
+        let found = try t3.remote_captain(config, delegated)
+        if found is .Ok(.Some(captain)) {
+            place.captain = captain.0.clone()
+            place.environment = captain.1.clone()
+        }
+    }
+    place
+}
+
+/// The id and the environment of the captain above a thread that another machine delegated here.
+fn T3.remote_captain(mut t3: T3, config: Config, delegated_from: std.json.Value) -> Option<(str, str)>
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let environment = text_at(delegated_from, "environmentId")
+    let parent = text_at(delegated_from, "threadId")
+    let claimed = holds(delegated_from, "claimId")
+    for _ in 0..MAX_LINEAGE {
+        if parent.is_empty() { return .None }
+        if claimed || t3.acts_as_captain(config, parent, environment)? { return .Some((parent, environment)) }
+        let above = t3.snapshot(config, parent, environment)?.thread
+        let delegated = copy_at(above, "delegatedFrom")
+        claimed = holds(delegated, "claimId")
+        if truthy(delegated) {
+            environment = text_at(delegated, "environmentId")
+            parent = text_at(delegated, "threadId")
+        } else {
+            parent = if text_at(above, "relationshipToParent") == "subagent" { text_at(above, "parentThreadId") } else { "" }
+        }
+    }
+    .None
+}
+
+/// The database of another machine is out of reach, so this reads what the thread did.
+fn T3.acts_as_captain(mut t3: T3, config: Config, thread_id: str, environment: str) -> bool
+    needs { std.sys.Host, http.Client }
+    fails { T3Unavailable }
+{
+    let before: Option<std.json.Value> = .None
+    for _ in 0..5u64 {
+        let page = t3.read(config, thread_id, environment, PAGE, HEAD_CHARS, before, [("view", string("activity"))])?
+        let items = items_at(page, "items")
+        for n in 0..items.len() {
+            if captain_sign(items[items.len() - 1 - n]) is .Some(answer) { return answer }
+        }
+        let earlier = copy_at(page, "earlierPosition")
+        if earlier.is_null() { break }
+        before = .Some(earlier)
+    }
+    false
+}
+
+/// Whether the item shows that its thread was or was not a captain then, `.None` when it says nothing about it.
+pub fn captain_sign(item: std.json.Value) -> Option<bool> {
+    let text = text_at(item, "text")
+    if text_at(item, "itemId").starts_with("turn-item:captain-role:") { return .Some(text != "Stopped being a captain") }
+    let opening = "{\"toolName\":\""
+    if text_at(item, "type") != "dynamic_tool" || !text.starts_with(opening) { return .None }
+    let rest = text[opening.len()..text.len()].clone()
+    let name = rest[0..rest.find("\"") ?? rest.len()].clone()
+    for tool in ["message_user", "user_status_update", "t3_captain_thread"] {
+        if name.ends_with(tool) { return .Some(true) }
+    }
+    .None
+}
+
+/// T3 tells a captain about every run of a thread on its machine. On another machine only about
+/// runs that the captain started and those that were running when it took the thread over.
+pub fn T3.captain_hears(mut t3: T3, config: Config, snap: Snapshot, place: Place) -> bool needs { std.sys.Host } {
+    if !holds(snap.thread, "delegatedFrom") || snap.runs.len() == 0 { return true }
+    let run = snap.runs[snap.runs.len() - 1].clone()
+    if parse_time(text_at(run, "requestedAt")) <= place.taken_over_at { return true }
+    for item in items_at(snap.pages[0], "items") {
+        if text_at(item, "type") == "user_message" && text_at(item, "runId") == text_at(run, "runId") {
+            return !t3.written_by_person_or_bot(config, item, snap.environment)
+        }
+    }
+    true
+}
+
+/// The bot that owns the thread, or why nobody does. Lines below a captain do not count, its bot owns all its threads.
+pub fn T3.owner(mut t3: T3, config: Config, start: Snapshot, place: Place, bots: Vec<str>) -> Result<str, str>
     needs { std.sys.Host, http.Client }
     fails { T3Unavailable }
 {
     let snap = start.clone()
+    if !place.captain.is_empty() {
+        snap = t3.snapshot(config, place.captain, place.environment) catch {
+            T3Unavailable { text } => {
+                if text.contains("thread_not_found") { return .Err("captain ${place.captain} not found") }
+                fail T3Unavailable { text: text.clone() }
+            }
+        }
+    }
     let unknown = ""
     for _ in 0..MAX_LINEAGE {
         let (bot, names) = t3.own_bot(config, mut snap, bots)?
