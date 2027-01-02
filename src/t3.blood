@@ -6,6 +6,11 @@ const PAGE: u64 = 100
 const RUN_LIMIT: u64 = 50
 const MAX_LINEAGE: u64 = 20
 pub const T3_OFF: str = "T3 server is not running"
+const CARD_ANSWER: str = "async-answer:runtime-request:captain:"
+const BY_PERSON_OR_BOT: str = """
+    (json_extract(payload_json, '$$.createdBy') = 'user' OR (json_extract(payload_json, '$$.creationSource') = 'mcp' AND message_id LIKE 'message:mcp:%'
+        AND json_extract(payload_json, '$$.senderThreadId') IS NULL AND json_extract(payload_json, '$$.linkedSender') IS NULL))
+    """
 const NOBODY: str = "no Spustil: line in it or its parents"
 
 pub struct T3Unavailable { text: str }
@@ -228,32 +233,54 @@ pub fn T3.last_text(mut t3: T3, config: Config, thread_id: str) -> str needs { s
     if items.len() > 0 { text_at(items[0], "text") } else { "" }
 }
 
-pub struct Question { text: str, kind: str, asked_at: f64, position: i64 }
-
-/// Questions that wait for an answer among the last `limit` items, the oldest first.
-pub fn T3.open_questions(mut t3: T3, config: Config, thread_id: str, limit: u64) -> Vec<Question>
-    needs { std.sys.Host, http.Client }
-    fails { T3Unavailable }
-{
-    let found: Vec<Question> = []
-    for item in items_at(t3.read(config, thread_id, "", limit, 4000, .None, [("view", string("activity"))])?, "items") {
-        let kind = text_at(item, "type")
-        if (kind != "user_input_request" && kind != "approval_request") || text_at(item, "status") != "waiting" { continue }
-        let text = text_at(item, "text")
-        let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
-        if asked is .Some(request) {
-            if request.is_object() {
-                text = dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
-            }
-        }
-        found.push(Question { text, kind, asked_at: parse_time(text_at(item, "updatedAt")), position: position(item) })
-    }
-    found
-}
+pub struct Question { text: str, kind: str, asked_at: f64 }
 
 pub fn T3.pending_question(mut t3: T3, config: Config, thread_id: str) -> Question needs { std.sys.Host, http.Client } fails { T3Unavailable } {
-    for question in t3.open_questions(config, thread_id, 30)? { return question.clone() }
-    Question { text: t3.last_text(config, thread_id)?, kind: "", asked_at: 0.0, position: -1 }
+    let page = t3.read(config, thread_id, "", 30, 4000, .None, [("view", string("activity"))])?
+    for item in items_at(page, "items") {
+        let kind = text_at(item, "type")
+        if (kind == "user_input_request" || kind == "approval_request") && text_at(item, "status") == "waiting" {
+            let text = text_at(item, "text")
+            let asked: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+            if asked is .Some(request) {
+                if request.is_object() {
+                    text = dump(if request.get_view("questions").is_some() { copy_at(request, "questions") } else { string(text) }, true)
+                }
+            }
+            return Question { text, kind, asked_at: parse_time(text_at(item, "updatedAt")) }
+        }
+    }
+    Question { text: t3.last_text(config, thread_id)?, kind: "", asked_at: 0.0 }
+}
+
+/// The open questions of a captain, the oldest first, and when a person or a bot wrote to it last.
+pub struct CaptainTalk { open: Vec<Question>, answered_at: f64 }
+
+/// T3 leaves a question open when a bot answers it by a message. It keeps the answer on the card as a
+/// message of a person, whoever answered. A captain works on after it asks, so a page of `t3_thread_read`
+/// does not have to reach back to the question.
+pub fn T3.captain_talk(mut t3: T3, config: Config, thread_id: str) -> CaptainTalk needs { std.sys.Host } fails { T3Unavailable } {
+    let id = sql_text(thread_id)
+    let complaint = "cannot read questions of captains"
+    let row = t3.look_up(config, """
+        SELECT json_object(
+            'answeredAt', (SELECT max(created_at) FROM orchestration_v2_projection_messages
+                WHERE thread_id = $id AND role = 'user' AND message_id NOT LIKE '$CARD_ANSWER%' AND $BY_PERSON_OR_BOT),
+            'open', (SELECT json_group_array(json_object('at', at, 'text', text)) FROM (
+                SELECT json_extract(payload_json, '$$.startedAt') AS at, json_extract(payload_json, '$$.questions') AS text
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id = $id AND type = 'user_input_request' AND status = 'waiting' ORDER BY at)))
+        """, complaint)
+    let talk = std.json.Value.parse(row) catch { _ => fail T3Unavailable { text: complaint } }
+    CaptainTalk {
+        open: [Question { text: text_at(one, "text"), kind: "user_input_request", asked_at: parse_time(text_at(one, "at")) } for one in items_at(talk, "open")],
+        answered_at: parse_time(text_at(talk, "answeredAt")),
+    }
+}
+
+/// Whether a captain waits for an answer.
+pub fn CaptainTalk.unanswered(talk: CaptainTalk) -> bool {
+    talk.open.len() > 0 && talk.open[talk.open.len() - 1].asked_at > talk.answered_at
 }
 
 /// The words of the question without its choices.
@@ -370,11 +397,8 @@ fn Snapshot.page(mut snap: Snapshot, mut t3: T3, config: Config, index: u64) -> 
     .Some(items_at(snap.pages[index], "items"))
 }
 
-/// T3 writes the answer to a captain's question as a message of a person, also when a bot answered.
-fn answers_captain(item: std.json.Value) -> bool { text_at(item, "messageId").starts_with("async-answer:runtime-request:captain:") }
-
 fn is_owner(item: std.json.Value) -> bool {
-    if answers_captain(item) { return false }
+    if text_at(item, "messageId").starts_with(CARD_ANSWER) { return false }
     text_at(item, "createdBy") == "user" || text_at(item, "creationSource") == "mcp"
 }
 
@@ -566,32 +590,15 @@ pub fn captain_sign(item: std.json.Value) -> Option<bool> {
 
 /// T3 tells a captain about the runs of a thread on its machine. On another machine only about
 /// runs that the captain started and those that were running when it took the thread over.
-pub fn T3.captain_hears(mut t3: T3, config: Config, mut snap: Snapshot, place: Place) -> bool
-    needs { std.sys.Host, http.Client }
-    fails { T3Unavailable }
-{
+pub fn T3.captain_hears(mut t3: T3, config: Config, snap: Snapshot, place: Place) -> bool needs { std.sys.Host } {
     if !holds(snap.thread, "delegatedFrom") || snap.runs.len() == 0 { return true }
     let run = snap.runs[snap.runs.len() - 1].clone()
     if parse_time(text_at(run, "requestedAt")) <= place.taken_over_at { return true }
-    for index in 0..5u64 {
-        let .Some(items) = snap.page(mut t3, config, index)? else { return true }
-        for item in items {
-            if text_at(item, "type") == "user_message" && text_at(item, "runId") == text_at(run, "runId") {
-                return !t3.written_by_person_or_bot(config, item, snap.environment)
-            }
-        }
-    }
-    true
-}
-
-/// Where a person or a bot wrote to the thread last. An answer to one question does not count, others can still be open.
-pub fn T3.last_word(mut t3: T3, config: Config, snap: Snapshot) -> i64 needs { std.sys.Host } {
-    let last: i64 = -1
-    for item in items_at(snap.pages[0], "items") {
-        if text_at(item, "type") != "user_message" || answers_captain(item) { continue }
-        if t3.written_by_person_or_bot(config, item, snap.environment) { last = position(item) }
-    }
-    last
+    t3.look_up(
+        config,
+        "SELECT $BY_PERSON_OR_BOT FROM orchestration_v2_projection_messages WHERE run_id = ${sql_text(text_at(run, "runId"))} AND role = 'user' ORDER BY created_at LIMIT 1",
+        "cannot tell what captains on other machines hear about, treating all as heard",
+    ) != "1"
 }
 
 /// The bot that owns the thread, or why nobody does. Lines below a captain do not count, its bot owns all its threads.
