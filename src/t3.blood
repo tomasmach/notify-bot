@@ -266,17 +266,33 @@ pub fn T3.captain_talk(mut t3: T3, config: Config, thread_id: str) -> CaptainTal
         SELECT json_object(
             'answeredAt', (SELECT max(created_at) FROM orchestration_v2_projection_messages
                 WHERE thread_id = $id AND role = 'user' AND message_id NOT LIKE '$CARD_ANSWER%' AND $BY_PERSON_OR_BOT),
-            'open', (SELECT json_group_array(json_object('at', at, 'text', text)) FROM (
+            'open', json((SELECT json_group_array(json_object('at', at, 'text', text || '')) FROM (
                 SELECT coalesce(json_extract(payload_json, '$$.startedAt'), json_extract(payload_json, '$$.updatedAt')) AS at,
                     coalesce(json_extract(payload_json, '$$.questions'), json_extract(payload_json, '$$.prompt'), '') AS text
                 FROM orchestration_v2_projection_turn_items
-                WHERE thread_id = $id AND type IN ('user_input_request', 'approval_request') AND status = 'waiting' ORDER BY at)))
+                WHERE thread_id = $id AND type IN ('user_input_request', 'approval_request') AND status = 'waiting' ORDER BY at))))
         """, complaint)
-    let talk = std.json.Value.parse(row) catch { _ => fail T3Unavailable { text: complaint } }
-    CaptainTalk {
-        open: [Question { text: text_at(one, "text"), kind: "user_input_request", asked_at: parse_time(text_at(one, "at")) } for one in items_at(talk, "open")],
-        answered_at: parse_time(text_at(talk, "answeredAt")),
+    if row.is_empty() { fail T3Unavailable { text: complaint } }
+    let .Some(talk) = read_talk(row) else {
+        t3.complain(complaint, "unexpected answer ${first_chars(row, 200)}")
+        fail T3Unavailable { text: complaint }
     }
+    talk
+}
+
+/// `.None` when the row does not look as expected, an unreadable question must not pass for no question.
+pub fn read_talk(row: str) -> Option<CaptainTalk> {
+    let talk = std.json.Value.parse(row) catch { _ => return .None }
+    let listed = if talk.get_view("open") is .Some(found) { found is .List(_) } else { false }
+    if !listed { return .None }
+    let open: Vec<Question> = []
+    for one in items_at(talk, "open") {
+        let asked_at = parse_time(text_at(one, "at"))
+        let worded = if one.get_view("text") is .Some(text) { text.is_str() } else { false }
+        if asked_at <= 0.0 || !worded { return .None }
+        open.push(Question { text: text_at(one, "text"), kind: "user_input_request", asked_at })
+    }
+    .Some(CaptainTalk { open: move open, answered_at: parse_time(text_at(talk, "answeredAt")) })
 }
 
 /// Whether a captain waits for an answer.
@@ -330,13 +346,16 @@ pub fn read_database(config: Config, query: str) -> str needs { std.sys.Host } f
 fn T3.look_up(mut t3: T3, config: Config, query: str, complaint: str) -> str needs { std.sys.Host } {
     read_database(config, query) catch {
         T3Unavailable { text } => {
-            if !t3.complaints.contains(complaint) {
-                log("$complaint: $text")
-                t3.complaints.push(complaint.clone())
-            }
+            t3.complain(complaint, text)
             ""
         }
     }
+}
+
+fn T3.complain(mut t3: T3, complaint: str, problem: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if t3.complaints.contains(complaint) { return }
+    log("$complaint: $problem")
+    t3.complaints.push(complaint.clone())
 }
 
 /// T3 does not return linkedSender from t3_thread_read, only its database tells a bot from a thread on another machine.
@@ -483,6 +502,7 @@ pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool
 {
     let place = Place { is_captain: false, taken_over_at: 0.0, captain: "", environment: "" }
     if !asking && !holds(thread, "delegatedFrom") && text_at(thread, "relationshipToParent") != "subagent" { return place }
+    let complaint = "cannot tell which threads have a captain, treating all as if they had none"
     let rows = t3.look_up(config, """
         WITH RECURSIVE up(step, id, payload) AS (
             SELECT 0, thread_id, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${sql_text(text_at(thread, "threadId"))}
@@ -493,15 +513,19 @@ pub fn T3.place(mut t3: T3, config: Config, thread: std.json.Value, asking: bool
                 AND json_extract(payload, '$$.delegatedFrom') IS NULL
         )
         SELECT json_object(
-            'id', id, 'takenOverAt', json_extract(payload, '$$.takenOver.at'), 'delegatedFrom', json_extract(payload, '$$.delegatedFrom'),
+            'id', id, 'takenOverAt', json_extract(payload, '$$.takenOver.at'), 'delegatedFrom', json(json_extract(payload, '$$.delegatedFrom')),
             'captain', json_extract(payload, '$$.captain') IS NOT NULL AND json_extract(payload, '$$.archivedAt') IS NULL
                 AND json_extract(payload, '$$.deletedAt') IS NULL AND json_extract(payload, '$$.handoff.state') IS NOT 'departed'
         ) FROM up ORDER BY step
-        """, "cannot tell which threads have a captain, treating all as if they had none")
+        """, complaint)
     let delegated: std.json.Value = .Null
     let first = true
     for line in rows.lines() {
         let row = std.json.Value.parse(line) catch { _ => std.json.Value.Null }
+        if !row.is_object() || (is_set(row, "delegatedFrom") && !copy_at(row, "delegatedFrom").is_object()) {
+            t3.complain(complaint, "unexpected answer ${first_chars(line, 200)}")
+            return place
+        }
         if first {
             place.is_captain = holds(row, "captain")
             place.taken_over_at = parse_time(text_at(row, "takenOverAt"))

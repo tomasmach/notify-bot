@@ -56,6 +56,16 @@ test "what shows that a thread on another machine is a captain" {
     assert captain_sign(json("{\"type\":\"assistant_message\",\"text\":\"Became a captain\"}")) == .None
 }
 
+test "an unexpected answer of the database does not pass for no question" {
+    let question = "{\"at\":\"2026-01-01T00:00:00.000Z\",\"text\":\"[]\"}"
+    if read_talk("{\"answeredAt\":null,\"open\":[$question]}") is .Some(talk) { assert talk.open.len() == 1 && talk.unanswered() } else { assert false }
+    if read_talk("{\"answeredAt\":null,\"open\":[]}") is .Some(talk) { assert !talk.unanswered() } else { assert false }
+    assert read_talk("{\"answeredAt\":null,\"open\":\"[]\"}") is .None
+    assert read_talk("{\"answeredAt\":null}") is .None
+    assert read_talk("{\"open\":[{\"at\":null,\"text\":\"[]\"}]}") is .None
+    assert read_talk("{\"open\":[{\"at\":\"2026-01-01T00:00:00.000Z\",\"text\":[]}]}") is .None
+}
+
 test "the words of a question" {
     assert question_words("[{\"id\": \"question\", \"question\": \"Nasadit?\", \"options\": [{\"label\": \"ano\"}]}]") == "Nasadit?"
     assert question_words("not JSON") == "not JSON"

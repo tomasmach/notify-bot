@@ -307,7 +307,7 @@ fn Bot.notify_captain_questions(mut bot: Bot, thread: std.json.Value, mut entry:
 {
     let talk = bot.t3.captain_talk(bot.config, text_at(thread, "threadId"))?
     let until = float_at(entry, "questionsUntil") ?? 0.0
-    let fresh = [question_words(question.text) for question in talk.open if question.asked_at > until]
+    let fresh = [question_words(question.text) for question in talk.open if question.asked_at > std.num.max(until, talk.answered_at)]
     if fresh.len() > 0 {
         if !bot.notify_state(thread, mut entry, "waiting", std.text.join(fresh, " "), at)? { return }
     }

@@ -50,6 +50,16 @@ class Webhook(Quiet):
         self.answer(200, {})
 
 
+UNTYPED_SQLITE = '''#!/usr/bin/python3 -I
+"""sqlite3 that gives JSON out of functions and subqueries as plain text, as some versions do."""
+import sqlite3, sys
+plain, database = sqlite3.connect(":memory:"), sqlite3.connect(f"file:{sys.argv[-2]}?mode=ro", uri=True)
+database.create_function("json_extract", 2, lambda value, path: plain.execute("SELECT json_extract(?, ?)", (value, path)).fetchone()[0])
+for row in database.execute(sys.argv[-1].replace("(SELECT json_group_array(", "(SELECT '' || json_group_array(")):
+    print(*("" if value is None else value for value in row), sep="|")
+'''
+
+
 class T3Handler(Quiet):
     def do_POST(self):
         if self.path == "/api/auth/websocket-ticket/rpc":
@@ -150,8 +160,15 @@ class Machine:
         self.server.shutdown()
         self.server.server_close()
 
+    def untype_sqlite(self):
+        os.makedirs(os.path.join(self.home, "bin"))
+        path = os.path.join(self.home, "bin/sqlite3")
+        with open(path, "w") as handle:
+            handle.write(UNTYPED_SQLITE)
+        os.chmod(path, 0o755)
+
     def env(self):
-        return {"HOME": self.home, "PATH": os.path.join(ROOT, "bin") + ":/usr/bin:/bin", "FAKE_HOSTS": os.path.join(ROOT, "hosts")}
+        return {"HOME": self.home, "PATH": os.path.join(self.home, "bin") + ":" + os.path.join(ROOT, "bin") + ":/usr/bin:/bin", "FAKE_HOSTS": os.path.join(ROOT, "hosts")}
 
     def start(self):
         with open(self.path("log"), "a") as output:
@@ -819,6 +836,21 @@ def captain_reports(hub, one, two):
     assert [(d["status"], d["lastMessage"]) for d in got("quick")] == [("waiting", "Smím?"), ("done", "čekám")], got("quick")
     passed("captain: a question is not lost when the webhook is down and the captain works on")
 
+    down.add("Garden PM")
+    hub.captain("late")
+    hub.asks("late", "Smím?")
+    time.sleep(1)
+    hub.run("late", "ano")
+    hub.end("late", index=0, text=None)
+    hub.end("late", text="hotovo i tak")
+    time.sleep(2)
+    down.clear()
+    wait(lambda: got("late", "done"), "end after an outage")
+    hub.says("late", "Ještě dodám detaily.")
+    time.sleep(3)
+    assert [d["status"] for d in got("late")] == ["done"], got("late")
+    passed("captain: a question answered by a message is not reported afterwards")
+
     hub.captain("needs approval")
     hub.asks("needs approval", "Spustit deploy?", kind="approval_request")
     wait(lambda: got("needs approval"), "approval a captain needs")
@@ -899,6 +931,24 @@ def captains_elsewhere(hub, one, two):
     time.sleep(2)
     assert not told("off") and set(two.calls) == {"t3_thread_list"}, (told("off"), two.calls)
     passed("machine of a possible captain is off: nobody is told before it is clear whose the thread is")
+
+    two.stop()
+    two.untype_sqlite()
+    two.start()
+    two.captain("asks there")
+    two.asks("asks there", "Kam s tím?")
+    two.end("asks there", text="čekám")
+    two.thread("delegated there", author=new)
+    two.threads["delegated there"]["delegatedFrom"] = {"environmentId": "hub", "threadId": "captain", "title": "captain"}
+    two.store("delegated there")
+    two.end("delegated there")
+    wait(lambda: got("asks there"), "question read by another sqlite3")
+    time.sleep(3)
+    assert [(d["status"], d["lastMessage"]) for d in got("asks there")] == [("waiting", "Kam s tím?")], got("asks there")
+    assert not told("delegated there") and "its captain gets the result" in two.log(), received
+    two.answered("asks there")
+    wait(lambda: got("asks there", "done"), "end after the answer")
+    passed("sqlite3 that forgets what is JSON: questions and captains on other machines are still read")
 
     two.stop()
     two.configure({**two.settings, "NOTIFY_STUCK_MINUTES": "0.1"})
