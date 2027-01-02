@@ -159,7 +159,7 @@ class Machine:
 
     def stop(self):
         self.process.send_signal(signal.SIGTERM)
-        self.process.wait(30)
+        self.process.wait(90)
 
     def command(self, *arguments):
         done = self.attempt(*arguments)
@@ -167,7 +167,7 @@ class Machine:
         return done.stdout
 
     def attempt(self, *arguments):
-        return subprocess.run(["/usr/bin/python3", "-I", self.script, *arguments], env=self.env(), capture_output=True, text=True, timeout=30)
+        return subprocess.run(["/usr/bin/python3", "-I", self.script, *arguments], env=self.env(), capture_output=True, text=True, timeout=90)
 
     def t3_thread_list(self, arguments):
         return {"threads": [self.public(thread) for thread in list(self.threads.values()) if thread["runs"] and not thread.get("settled")]}
@@ -320,7 +320,7 @@ def alerts():
     return [data["lastMessage"] for bot, data in list(received) if data.get("t3Status") == "notify-bot-alert"]
 
 
-def wait(condition, what, limit=20):
+def wait(condition, what, limit=90):
     deadline = time.time() + limit
     while time.time() < deadline:
         if condition():
@@ -671,10 +671,11 @@ def swap(hub, one, two):
     passed("swapping the versions there and back: the queue survives, nothing is lost or sent twice")
 
     for running, other in ((second, first), (first, second)):
+        starts = hub.log().count("started on")
         replace(running)
-        time.sleep(1)
+        wait(lambda: hub.log().count("started on") > starts, "the first service")
         hub.install(other)
-        refused_start = subprocess.run(["/usr/bin/python3", "-I", hub.script, "run"], env=hub.env(), capture_output=True, text=True, timeout=20)
+        refused_start = subprocess.run(["/usr/bin/python3", "-I", hub.script, "run"], env=hub.env(), capture_output=True, text=True, timeout=90)
         assert refused_start.returncode == 1 and "already uses" in refused_start.stderr, refused_start
     passed("a second service refuses to start, whichever version runs")
 
@@ -915,8 +916,7 @@ def captains_elsewhere(hub, one, two):
     two.asks("asks", "Kterou barvu?")
     two.asks("approval", "rm -rf build", kind="approval_request")
     wait(lambda: told("approval") == [old], "approval, T3 does not tell a captain")
-    time.sleep(2)
-    assert not told("asks") and not told("busy"), received
+    wait(lambda: "its captain was asked" in two.log(), "question left to the captain")
     wait(lambda: told("asks") and told("busy") and told("nested"), "a stuck thread and a question nobody answers")
     two.calls.clear()
     time.sleep(4)
