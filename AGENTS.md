@@ -13,5 +13,6 @@ Written in Blood, `src/`. `notify-bot.py` is only a launcher that starts the bin
 - A quiet thread must cost T3 Code nothing: only `t3_thread_list` every 15 seconds.
 - Signatures and HTTPS go through `crypto.awslc` and `tls.awslc`, never through the `Unaudited` layers.
 - Only the Blood version knows captains. They are in `T3.place`: the database of this machine says who is a captain, for a thread delegated from another machine the claim or the items of its parent do. What T3 Code tells a captain by itself is in `T3.captain_hears`. Questions of a captain are read from the database too (`T3.captain_talk`): it works on after it asks and a page of `t3_thread_read` holds only 30 kB. After a T3 Code update that changes captains check both against its source.
+- SQLite versions differ in whether JSON from a function or a subquery is still JSON inside `json_object`. Wrap it in `json(...)`, and text that only looks like JSON in `... || ''`. Check the shape of the answer and log an unexpected one, never read it as empty. Run the captain scenarios on Linux too.
 - `captain` is the only command that writes to T3 Code. Keep its permission short, revoked on every path and out of every message.
 - The repo is public. Real bot and machine names, `env`, `bots.json`, webhook URLs, routine and thread IDs, logs and state never belong here. Use the made-up names from the tests.
