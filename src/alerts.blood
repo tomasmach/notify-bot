@@ -1,7 +1,7 @@
 namespace notify_bot
 
 const STALE_SECONDS: f64 = 900.0
-const REMOTE: str = "/usr/bin/python3 -I .local/bin/notify-bot.py"
+pub const REMOTE: str = "/usr/bin/python3 -I .local/bin/notify-bot.py"
 
 /// alerts.json, held under the same lock as in the Python version until `close_ledger`.
 linear struct Ledger { lock: std.os.Fd, before: str, alerts: std.json.Value }
@@ -207,7 +207,7 @@ pub fn deliver(config: Config, bot: str, body: std.json.Value) -> Option<str>
 }
 
 /// Runs `command` on `host`; `.None` when ssh cannot start or takes over a minute.
-fn ssh(host: str, command: str, input: str) -> Option<std.sys.Output> needs { std.sys.Host } {
+pub fn ssh(host: str, command: str, input: str) -> Option<std.sys.Output> needs { std.sys.Host } {
     try {
         let ssh = std.sys.command("ssh")
         ssh.args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.clone(), command.clone()]

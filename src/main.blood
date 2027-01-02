@@ -2,6 +2,7 @@ namespace notify_bot
 
 const USAGE: str = """
 usage: notify-bot.py [run | check | alerts | post | watch | wake]
+       notify-bot.py captain <threadId>
        notify-bot.py add-bot <name> <url> <routineId>
        notify-bot.py test --bot <name>
 """
@@ -24,8 +25,9 @@ fn check(config: Config) needs { std.sys.Host, http.Client } fails { T3Unavailab
         let id = text_at(thread, "threadId")
         let outcome = try {
             let snap = t3.snapshot(config, id, "")?
-            match t3.owner(config, mut snap, bots)? {
-                .Ok(name) => "POST to $name",
+            let place = t3.place(config, snap.thread, false)
+            match t3.owner(config, snap, place, bots)? {
+                .Ok(name) => if place.captain.is_empty() { "POST to $name" } else { "a captain of $name watches it" },
                 .Err(reason) => "no POST: $reason",
             }
         } catch { T3Unavailable { text } => "no POST: cannot tell ($text)" }
@@ -115,18 +117,20 @@ fn hub_command(config: Config, args: Vec<str>) -> str
 fn understood(args: Vec<str>) -> bool {
     match args[0] {
         "run" | "check" | "alerts" | "post" | "watch" | "wake" => args.len() == 1,
+        "captain" => args.len() == 2,
         "add-bot" => args.len() == 4,
         "test" => (args.len() == 3 && args[1] == "--bot") || (args.len() == 2 && args[1].starts_with("--bot=")),
         _ => false,
     }
 }
 
-fn answer(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, crypto.Crypto } {
+fn answer(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client, http.HostLookup, tls.Tls, crypto.Crypto } {
     let problem = try {
         let config = load_config()?
         match args[0] {
             "run" => return run(move config)?,
             "check" => { check(config)?; "" }
+            "captain" => return captain(config, args[1]),
             _ => hub_command(config, args)?,
         }
     } catch {

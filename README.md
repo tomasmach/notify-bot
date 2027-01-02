@@ -2,7 +2,7 @@
 
 Tells a bot in [OpenBot](https://github.com/openbot-hub/openbot) when its [T3 Code](https://t3.codes) thread is done, waits for an answer, failed or got stuck. The bot does not have to poll its threads.
 
-It is for you if you run T3 Code on one or more of your own machines (macOS or Linux) and let OpenBot bots start threads there. It is one binary written in [Blood](https://github.com/anomalyco/blood). The older Python version is in [python/](python/notify-bot.py) and the two can replace each other at any time.
+It is for you if you run T3 Code on one or more of your own machines (macOS or Linux) and let OpenBot bots start threads there. It is one binary written in [Blood](https://github.com/anomalyco/blood). The older Python version is in [python/](python/notify-bot.py) and the two can replace each other at any time, but it [does not know captains](#captains).
 
 Blood is early pre-alpha. Webhook signatures and HTTPS use AWS-LC, but the Blood bindings around it have not been audited.
 
@@ -36,6 +36,30 @@ T3 Code does not say in its API that a message came from a thread on another mac
 
 Threads that wait for a build, CI or another thread are not reported. The end of a child thread is not reported either, its parent gets the result. When a person wrote last, `done` and `error` come after 3 quiet minutes with `machWroteLast: true` (the field is named after the author), `waiting` and `stuck` do not come at all.
 
+## Captains
+
+A captain (T3 Code, Settings, Labs) is a thread that only starts and runs other threads. `notify-bot.py captain <threadId>` makes one from a thread that a bot started. On the hub it finds the thread on any machine. It takes a permission for 2 minutes, revokes it at once and checks the result in T3 Code. When T3 Code refuses, it says why and exits with a non-zero code.
+
+The bot of a captain hears:
+
+- `done` once, after all its threads are finished and no question is open. What it writes meanwhile is not reported.
+- `waiting` at once when the captain asks, with the question in `lastMessage`, even if its threads still work.
+- `error` and `stuck` of the captain itself. Waiting for its threads is not `stuck`.
+
+Threads under a captain are silent, also on another machine and with their own `Spustil:` line. T3 Code tells the captain when they end, fail or ask. The rest goes to the bot of the captain:
+
+- a stuck thread and a request for approval,
+- a question that nobody has answered for 30 minutes, because a captain leaves questions for a person open and says nothing,
+- on another machine, the end of a run that somebody else than the captain started.
+
+A captain without a bot, and its threads, are not reported to anyone. A captain that was settled after its work and got more is not watched until it writes or asks, because T3 Code keeps it settled. If it fails before that, nobody hears it.
+
+T3 Code tells only its database who is a captain. If a T3 Code update makes that impossible, the log says `cannot tell which threads have a captain` and all threads are reported as if they had none.
+
+The Python version has no `captain` command, reports the end of a thread that a captain took over to the bot in its own line too, sends `done` next to an open question of a captain and does not pass on what the captain cannot hear.
+
+## Webhook
+
 The webhook gets signed JSON of type `t3.thread`. Its `data` has `machine`, `threadId`, `projectId`, `title`, `status`, `t3Status`, `lastMessage` (300 characters), `machWroteLast`, `spustil` (the bot), `link` and `eventId`.
 
 ## Setup
@@ -56,6 +80,7 @@ Other settings for `env`: `NOTIFY_POLL_SECONDS` (15), `NOTIFY_QUIET_SECONDS` (18
 notify-bot.py check     which open threads it watches and who gets the report
 notify-bot.py alerts    what is broken now (hub only)
 notify-bot.py wake      the same for an OpenBot check script: prints new alerts and {"wakeAgent": true|false}
+notify-bot.py captain <threadId>
 notify-bot.py test --bot "<name>"
 notify-bot.py add-bot "<name>" <url> <routineId>
 ```
@@ -73,8 +98,8 @@ You need Blood 0.0.28, pinned in [package.blood](package.blood): `curl -fsSL htt
 ./build.sh Linux-x86_64             the Linux binary, built in a container
 blood test                          unit tests
 python3 test_notify_bot.py          three fake machines with fake T3 Code servers and webhooks, about a minute
-python3 test_notify_bot.py python   the same scenarios for the Python version
-python3 compare.py                  both versions over the real T3 Code of this machine, reads only, tells no bot
+python3 test_notify_bot.py python   the same scenarios for the Python version, without captains
+python3 compare.py                  both versions over the real T3 Code of this machine, reads only, tells no bot; captains apart
 python3 benchmark/benchmark.py      speed and size of both versions
 ./deploy                            put main on all machines
 ./deploy --python                   go back to the Python version
