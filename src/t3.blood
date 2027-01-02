@@ -267,9 +267,10 @@ pub fn T3.captain_talk(mut t3: T3, config: Config, thread_id: str) -> CaptainTal
             'answeredAt', (SELECT max(created_at) FROM orchestration_v2_projection_messages
                 WHERE thread_id = $id AND role = 'user' AND message_id NOT LIKE '$CARD_ANSWER%' AND $BY_PERSON_OR_BOT),
             'open', (SELECT json_group_array(json_object('at', at, 'text', text)) FROM (
-                SELECT json_extract(payload_json, '$$.startedAt') AS at, json_extract(payload_json, '$$.questions') AS text
+                SELECT coalesce(json_extract(payload_json, '$$.startedAt'), json_extract(payload_json, '$$.updatedAt')) AS at,
+                    coalesce(json_extract(payload_json, '$$.questions'), json_extract(payload_json, '$$.prompt'), '') AS text
                 FROM orchestration_v2_projection_turn_items
-                WHERE thread_id = $id AND type = 'user_input_request' AND status = 'waiting' ORDER BY at)))
+                WHERE thread_id = $id AND type IN ('user_input_request', 'approval_request') AND status = 'waiting' ORDER BY at)))
         """, complaint)
     let talk = std.json.Value.parse(row) catch { _ => fail T3Unavailable { text: complaint } }
     CaptainTalk {
