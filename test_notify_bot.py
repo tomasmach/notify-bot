@@ -93,7 +93,9 @@ class Machine:
             os.makedirs(os.path.join(self.home, path))
         self.database = os.path.join(self.home, ".t3/userdata/statev2.sqlite")
         with sqlite3.connect(self.database) as database:
-            database.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)")
+            database.execute("CREATE TABLE orchestration_v2_projection_messages "
+                             "(message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)")
+            database.execute("CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT, payload_json TEXT)")
             database.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT)")
         self.script = os.path.join(self.home, ".local/bin/notify-bot.py")
         self.install(TESTED)
@@ -192,6 +194,8 @@ class Machine:
         earlier = [item for item in items if before is None or item["position"] < before]
         chosen = earlier[-arguments.get("limit", 100):]
         cut = arguments.get("maxCharsPerItem", 4000)
+        while sum(len(item["text"][:cut]) + 300 for item in chosen) > 30_000:
+            chosen = chosen[1:]
         return {
             "thread": self.public(thread), "recentRuns": list(reversed(thread["runs"])),
             "items": [{**item, "text": item["text"][:cut]} for item in chosen],
@@ -210,11 +214,17 @@ class Machine:
         fields = {"messageId": f"{name}-{number}" if by == "user" else ids[sender], "runId": run or self.threads[name]["runs"][-1]["runId"]}
         if sender == "thread":
             fields["senderThreadId"] = "somewhere"
-        if by == "agent":
-            payload = {"linkedSender": {"threadId": "somewhere"}} if sender == "linked" else {}
-            with sqlite3.connect(self.database) as database:
-                database.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)", (fields["messageId"], json.dumps(payload)))
-        self.add(name, "user_message", text, by, "web" if by == "user" else "mcp", **fields)
+        if sender == "linked":
+            fields["linkedSender"] = {"threadId": "somewhere"}
+        self.store_message(name, text, by, "web" if by == "user" else "mcp", **fields)
+
+    def store_message(self, name, text, by, source, **fields):
+        now = iso(time.time())
+        with sqlite3.connect(self.database) as database:
+            database.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, 'user', ?, ?)", (
+                fields["messageId"], name, fields["runId"], now, json.dumps({"createdBy": by, "creationSource": source, **fields})))
+        fields.pop("linkedSender", None)
+        self.add(name, "user_message", text, by, source, **fields)
 
     def thread(self, name, author="Garden PM", parent=None, by="agent"):
         now = time.time()
@@ -258,10 +268,16 @@ class Machine:
 
     def asks(self, name, text, kind="user_input_request"):
         self.threads[name]["pendingRequestCount"] = 1
-        self.add(name, kind, json.dumps([{"id": "question", "question": text}]), status="waiting")
+        questions = [{"id": "question", "question": text}]
+        with sqlite3.connect(self.database) as database:
+            database.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, 'waiting', ?)",
+                             (name, kind, json.dumps({"startedAt": iso(time.time()), "questions": questions})))
+        self.add(name, kind, json.dumps(questions, separators=(",", ":"), ensure_ascii=False), status="waiting")
 
     def answered(self, name):
         self.threads[name]["pendingRequestCount"] = 0
+        with sqlite3.connect(self.database) as database:
+            database.execute("UPDATE orchestration_v2_projection_turn_items SET status = 'completed' WHERE thread_id = ?", (name,))
         for item in self.threads[name]["items"]:
             if item.get("status") == "waiting":
                 item["status"] = "completed"
@@ -269,8 +285,8 @@ class Machine:
     def answer_card(self, name, text):
         self.answered(name)
         self.run(name)
-        self.add(name, "user_message", text, by="user", source="server", messageId="async-answer:runtime-request:captain:1",
-                 runId=self.threads[name]["runs"][-1]["runId"])
+        self.store_message(name, text, "user", "server", runId=self.threads[name]["runs"][-1]["runId"],
+                           messageId=f"async-answer:runtime-request:captain:{len(self.threads[name]['items'])}")
 
     def waits_for(self, name, *children):
         self.threads[name]["pendingBackgroundTasks"] = [{"kind": "subagent", "childThreadId": child} for child in children]
@@ -738,9 +754,8 @@ def captain_reports(hub, one, two):
     hub.waits_for("captain", "worker")
     hub.asks("captain", "Můžu nasadit?")
     wait(lambda: got("captain", "waiting"), "question while a thread works")
-    for number in range(60):
-        hub.add("captain", "reasoning", f"krok {number}")
-        time.sleep(0.02)
+    for number in range(20):
+        hub.add("captain", "dynamic_tool", "výstup " * 600)
     hub.end("captain", text="čekám")
     hub.end("worker")
     hub.waits_for("captain")
@@ -766,7 +781,8 @@ def captain_reports(hub, one, two):
     hub.end("talks", text="čekám")
     time.sleep(3)
     hub.run("talks", "Spustil: Garden PM\nano, obojí")
-    hub.says("talks", "Jdu na to.")
+    for number in range(130):
+        hub.add("talks", "assistant_message", f"krok {number}", runId="talks:2")
     hub.end("talks", text="obojí hotovo")
     wait(lambda: got("talks", "done"), "answer written as a message, T3 leaves the questions open")
     hub.run("talks", "a ještě")
@@ -785,6 +801,21 @@ def captain_reports(hub, one, two):
         ("waiting", "První?", False), ("waiting", "Druhá?", False), ("done", "obojí hotovo", False),
         ("waiting", "První?", False), ("waiting", "Čtvrtá?", False), ("done", "úplně vše", False)], got("talks")
     passed("captain: more questions, each once, answered by a message or on the card, never lose the end")
+
+    down.add("Garden PM")
+    hub.captain("quick")
+    hub.asks("quick", "Smím?")
+    time.sleep(1)
+    for number in range(20):
+        hub.add("quick", "dynamic_tool", "výstup " * 600)
+    hub.end("quick", text="čekám")
+    time.sleep(2)
+    down.clear()
+    wait(lambda: got("quick"), "question after an outage")
+    hub.write_message("quick", "ano, a pokračuj")
+    time.sleep(3)
+    assert [(d["status"], d["lastMessage"]) for d in got("quick")] == [("waiting", "Smím?"), ("done", "čekám")], got("quick")
+    passed("captain: a question is not lost when the webhook is down and the captain works on")
 
     hub.end(hub.run("captain", "a dál"), "failed", text=None)
     wait(lambda: got("captain", "error"), "failed captain")
@@ -885,6 +916,9 @@ def captains_elsewhere(hub, one, two):
     assert not told("captain 2") and not told("captain 3")
     passed("stuck thread, approval and a question left without an answer go to the bot of the captain, a waiting captain is not stuck")
 
+    one.captain("asks before the update")
+    one.asks("asks before the update", "Stará otázka?")
+    wait(lambda: got("asks before the update"), "question before the update")
     before = len(received)
     for version in ("python", "blood"):
         one.stop()
@@ -899,8 +933,10 @@ def captains_elsewhere(hub, one, two):
             one.end("old")
             wait(lambda: told("old") == [new], "the older version reports it")
     time.sleep(3)
-    assert len(received) == before + 1, received[before:]
-    passed("after an update from the older version nothing old is sent")
+    assert [data["threadId"] for _, data in received[before:] if data["threadId"] != "notify-bot"] == ["old"], received[before:]
+    one.asks("asks before the update", "Nová otázka?")
+    wait(lambda: [d["lastMessage"] for d in got("asks before the update")] == ["Stará otázka?", "Nová otázka?"], "question after the update")
+    passed("after an update from the older version nothing old is sent, a new question is")
 
 
 PARTS = [threads_and_keys, restart_and_mach, handovers, outages, watchers, swap]
